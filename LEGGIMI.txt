@@ -1,0 +1,68 @@
+FM-1 GRANULAR-1
+
+FLASH: backup in M-Flasher, tieni REC all'accensione (modalita' download), carica il .fwsc.
+Torna al download tenendo premuti entrambi i tasti ottava per 2 secondi.
+rticx-granular.fwsc = completo. rticx-granular-lite.fwsc = 6 grani, 4 voci, senza riverbero (usalo se compare LATE).
+
+PULSANTI
+HOME pagina GRAIN (tenuto: tempi)  SEL opzioni  FX filtro>saturator>reverb (ripremi per ciclare)  ENV ADSR
+LFO 3 LFO (ripremi per ciclare)  GLO globali  EDIT (tenuto) = secondo livello manopole
+SEQ (tenuto) + manopola = assegna l'LFO scelto  PLAY voce manuale  REC fase bloccata/libera  SAVE slot USER 1-4 (RAM)
+
+RITMO GENERATIVO (ARP)
+ARP apre la pagina RHYTHM e accende il generatore; ripremi ARP sulla pagina per fermarlo.
+Pagina RHYTHM: TEMPO (BPM 40-240), PATTERN (EUCLID / PROB / EUC+PROB), STEPS 1-16, HITS;
+con EDIT: ROTATE, PROB, GATE, SWING.
+GLO con EDIT: NOTES (CYCLE / RANDOM / WALK pentatonico) e EVOLVE (il pattern muta da solo a fine battuta).
+Le note vengono dai tasti tenuti; senza tasti suona C3. Le velocity hanno accenti sui tempi forti.
+Riga di step sullo schermo: arancio = colpo, bianco = step attuale.
+Con il generatore acceso l'arpeggiatore e' escluso.
+
+SCHERMO
+Sfondo = wavetable della sorgente (x posizione, y fase, luce ampiezza), grani = punti con alone che salgono
+lungo la fase, [ ] verde dimensione, [ ] ambra cloud (area illuminata), linea arancio position,
+VU segmentato con picco, barre LFO in alto a destra.
+
+=== v4: RITMO RICCO + VOCE ===
+ARP (EDIT+ARP = on/off): premi ancora per ciclare RHYTHM A -> B -> C
+  A: TEMPO PATTERN STEPS HITS (EDIT: ROTATE PROB GATE SWING)
+  B: corsia polimetrica B steps/hits/rotate/note (EDIT: STYLE DIVISION DIRECT RATCHET)
+  C: JUMP POS, JUMP FIL, ACCENT, EVOLVE (EDIT: NOTES, RATCH P)
+  Stili: FOUR TECHNO BROKEN POLY SHUFFLE BURST SPARSE CHAOS
+REC (EDIT+REC = voce on/off): pagina VOICE poi TEXT
+  VOICE: VOICE LEVEL SPEED PITCH (EDIT: TRIGGER FORMANT MIX)
+  Voci: MAN WOMAN CHILD GIANT ROBOT WHISPER ALIEN CHOIR
+  TRIGGER: LOOP / SYLLABLE / WORD (una sillaba o parola per nota/colpo ritmico)
+  TEXT: CURSOR CHAR LENGTH PHRASE (EDIT: manopola 1 destra = inserisci, sinistra = cancella)
+Sintesi vocale a formanti, pronuncia italiana, max 40 caratteri, niente accenti.
+Controlla AUD US e LATE nel footer; se il carico e' alto usa la versione lite.
+
+=== v5: EFFETTI, LAUNCH PADS, BATTERIA, VOCE EN, GRAFICA ASTEROIDS ===
+FX cicla: FILTER -> SATURATE -> REVERB -> DELAY -> MOD FX
+  DELAY: DIV (1/16 .. 1/2T, sincronizzato al TEMPO) FEEDBACK TONE MIX (EDIT: WIDTH ping-pong, WOW)
+  MOD FX: TYPE (PHASER TREMOLO AUTOPAN RINGMOD WOBBLE) RATE DEPTH MIX
+GLO: GLOBAL <-> LAUNCH. Nella pagina LAUNCH i tasti 1-23 sono pad effetto (non suonano note):
+  STUT 1/8 1/16 1/32 1/3, TAPE STOP, THROW, LOOP, REV SHORT, REV FREEZE, GATE 1/16 1/8, CRUSH,
+  PHONE, SWEEP, DIVE, SCATTER, OCT UP, OCT DOWN, FIFTH, WOBBLE, ROLL, DRUM CUT, FILL.
+  Manopola 1 = MOMENT / LATCH (i pad restano accesi).
+PLAY apre DRUM A (EDIT+PLAY = batteria on/off), ripremi per DRUM B.
+  DRUM A: KIT (HOUSE TECHNO DUB BROKEN TRAP BREAK ELECTRO MINIMAL) LEVEL TUNE DECAY (EDIT: DENSITY FILL REV DUCK)
+  DRUM B: mix KICK SNARE CLAP CHAT OHAT PERC, DRIVE, SWING. Sidechain: il kick abbassa i grani.
+  Sintesi batteria: kick sweep, snare, clap, hat metallici, perc FM. Segue TEMPO e SWING del generatore.
+HOME + EDIT = voce manuale (prima era PLAY).
+VOCE: LANGUAGE ITALIANO / ENGLISH, TO GRAIN (NO DIRECT / GRAINS / BOTH: la voce entra nel buffer
+  granulare), SPEED fino a ~10x piu' lenta. TEXT: frasi inglesi aggiunte.
+SEL: nuovo SUB (sinusoide un'ottava sotto). Grani con interpolazione Hermite e filtro anti-alias.
+SCHERMO: stile vettoriale Asteroids: onda a polilinea, grani = asteroidi rotanti, navicella sulla position
+  che spara ai colpi, dischi volanti = formanti voce, corsie ritmo a navicelle, 6 piste batteria.
+  Intestazione: corretto il taglio in basso.
+Limiti: pronuncia inglese approssimata, niente accenti; non misurato il carico CPU su hardware:
+  controlla AUD US (limite ~2900) e LATE, usa la versione lite se serve.
+
+
+=== GRANULAR-1 (v5b) ===
+Nome firmware: GRANULAR-1, autore P#, licenza GPL-3.0. File: GRANULAR-1.fwsc (pieno) e GRANULAR-1-lite.fwsc.
+Splash con nome e crediti all'accensione (2,5 s).
+LATE ora compare solo se c'e' stata una mancata scadenza audio negli ultimi ~2 s (prima restava acceso per sempre).
+Interpolazione grani: Hermite solo per letture lente, lineare per le altre (meno CPU).
+Se LATE compare spesso con tutto acceso (delay + drum + molte voci) usa GRANULAR-1-lite.
