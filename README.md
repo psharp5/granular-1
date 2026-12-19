@@ -1,0 +1,18 @@
+# GRANULAR-1
+
+Polyphonic granular synthesizer for the M-VAVE FM-1, inspired by the Endorphin.es Evil Pet.
+By P#. Licensed GPL-3.0 (see LICENSE).
+
+## Features
+- 12 grains / 8 voices (lite build: 6 / 4), morph / formant / odd wavetables, SUB oscillator
+- Filter, saturator, reverb, ping-pong delay, mod FX; LAUNCH pads (stutter, tape stop, throw, reverse, gate, crush...)
+- Generative rhythm (euclid / prob, polymeter lanes A/B/C) and a 6-voice drum machine with 8 kits and sidechain
+- Formant voice synth (Italian / English), can be routed into the grain buffer
+- Vector "Asteroids" style display
+
+See `firmware/LEGGIMI.txt` (Italian) for controls.
+
+## Credits and licenses
+- Built on [fm1-rust](https://github.com/fm1-rust/fm1-rust) (MIT, (c) 2026 FM-1 Rust Developers), see LICENSE-fm1-rust-MIT.txt.
+- granular-core, drums, FX, speech and UI code: original, GPL-3.0.
+- Techniques studied from DUBPLATE (GPL-3.0) and fm1-amb (MPL-2.0); no code copied.

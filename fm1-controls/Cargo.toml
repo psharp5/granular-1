@@ -1,0 +1,22 @@
+[package]
+name = "fm1-controls"
+version = "0.3.0-pre"
+edition = "2024"
+rust-version.workspace = true
+description = "Asynchronous front-panel input for the M-VAVE FM-1"
+license = "MIT"
+repository = "https://github.com/fm1-rust/fm1-rust"
+keywords = ["fm1", "async", "controls"]
+categories = ["asynchronous", "embedded", "no-std"]
+
+[dependencies]
+critical-section = "1"
+fm1.workspace = true
+heapless = { version = "0.9", default-features = false }
+rtic-sync = { version = "1.6.1", default-features = false }
+
+[target.'cfg(not(target_os = "none"))'.dev-dependencies]
+critical-section = { version = "1", features = ["std"] }
+
+[lints]
+workspace = true

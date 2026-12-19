@@ -1,0 +1,9 @@
+[package]
+name = "granular-core"
+description = "Motore granulare polifonico no_std, virgola fissa, senza allocatore"
+edition = "2021"
+license = "MIT"
+version = "0.1.0"
+publish = false
+
+[dependencies]

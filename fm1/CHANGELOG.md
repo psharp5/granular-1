@@ -1,0 +1,225 @@
+# Changelog
+
+All notable changes to this project will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## Unreleased
+
+### Added
+
+- Allow `Cpu0` to transfer the Bluetooth foreground handle from startup
+  to an interrupt task while the radio handlers remain bound to CPU0.
+- Expose `time::ns_to_cycles` so blocking and async drivers can share
+  the same rounding rule for the 24 MHz crystal.
+
+### Changed
+
+- Change the development Bluetooth radio API to take a `Scan` configuration
+  and complete advertising slices. `Handler::transmit` returns the packet
+  slice or `None` when there is nothing to send.
+- Use the shared TIMER4 timebase and an interrupt-masked clock selector
+  for WL82 radio startup and timing.
+- Encode and apply the 68-byte WL82 calibration record in safe Rust.
+  The optional Bluetooth driver uses a table-free CRC-16/XMODEM checksum.
+- Move to the `wl82-pac` ownership model for the radio, timers, and display.
+  Use `Board::take()` or the board passed to the firmware entry point.
+  `Board` is now non-exhaustive. Use `..` in destructuring patterns so
+  applications can accept new peripherals and different feature sets.
+- With `bluetooth` enabled, move `board.bluetooth` into the radio driver.
+  This replaces `board.take_bluetooth()` in development builds.
+- The owned registers change the auto traits of timer handles. `Alarm`
+  no longer implements `Sync`. `Board`, `Timers`, and `Alarm` no longer
+  implement `RefUnwindSafe`.
+
+### Fixed
+
+- Read C#5 through G5 on the sweeps where PA6 stays an input. A missed
+  switch reading during the velocity probe or an unfinished ADC conversion
+  can no longer suppress a press in `TouchControls`.
+
+## 0.2.7 (2026-12-12)
+
+### Fixed
+
+- Keep stack painting opt-in when linking without LTO. An unused stack
+  reader could pull in the startup prefix and fail a normal `-Tfm1.ld`
+  link with an undefined `__fm1_paint_cpu0` symbol.
+
+## 0.2.6 (2026-12-12)
+
+### Added
+
+- Expose the white and black keys in physical order through `PianoKey::WHITE`
+  and `PianoKey::BLACK`. Add `is_black`, `midi_note`, and `from_midi_note`
+  for the untransposed F3 to G5 keyboard.
+- Iterate over pressed, released, and held piano keys on a `Scan`, and recognize
+  a two-switch chord in either press order with `chord_pressed`.
+- Read all four numbered knobs with `Scan::knob_deltas`, iterate over
+  `Encoder::KNOBS`, and detect turns on any encoder with `Scan::any_encoder_turned`.
+- Read the chip, core, and m-bootloader IDs through `identity`. Inspect the
+  first USB copy fault and the live DMA status from a panic handler.
+- Assemble and packetize USB-MIDI SysEx frames without allocation. Keep
+  pending replies across polls with `SysExTx`. The Firmware Hub updater
+  and USB log use the shared packetizer.
+- Expose the fixed CPU1 probe, worker lifecycle, and terminal fault
+  reporting through `cpu1`.
+- Opt in to stack watermarks with `fm1-stack-watermark.x` and up to 208 KiB
+  of additional uninitialized SRAM for XIP firmware with `fm1-xip-ram.x`.
+
+## 0.2.5 (2026-12-09)
+
+### Changed
+
+- Honor Cargo size profiles for the FM-1 C runtime
+
+## 0.2.4 (2026-12-02)
+
+### Added
+
+- Add the opt-in `fm1-cpu1-stack.x` linker script for CPU1 workers. The BSP
+  installs the application's user stack and its own supervisor stack, verifies
+  both sets of bounds before entering user mode, and records faults in SRAM
+  without using the faulting stack.
+- Add the `stack-test` example and `cpu1-stack-test` feature. On the FM-1,
+  a single push at the stack floor changed the adjacent word and raised a
+  stack exception. A worker must still fit its allocated stack.
+
+## 0.2.3 (2026-12-01)
+
+### Added
+
+- Add the opt-in `firmware-update` feature for Firmware Hub updates over
+  USB-MIDI. `FirmwareUpdate` reports the release ID set by `FM1_PRODUCT_ID`
+  and verifies the staged loader before rebooting. The `firmware-update`
+  example shows how to integrate the service.
+
+### Changed
+
+- Declare Rust 1.95 as the minimum supported Rust version.
+- Update the crate license metadata to `MIT AND MPL-2.0` to account for the
+  Felucca code included in the BSP.
+
+## 0.2.2 (2026-11-29)
+
+### Changed
+
+- Allow firmware to reserve multiple sectors per flash record and configure the
+  slot count at link time. `Store::slot_count` and `Store::max_len` report the
+  capacity. The `F1S2` on-flash format binds a record to its layout. Applications
+  upgrading from `F1S1` can reclaim the partition and seed their defaults.
+- The example build scripts now use `fm1 package --app-only` to produce
+  flashable firmware and raw emulator images.
+
+## 0.2.1 (2026-11-26)
+
+### Added
+
+- Add `usb-audio-capture` to stream stereo 16-bit PCM at 44.1 kHz to a USB
+  host alongside MIDI. On a qualified FM-1, `UsbPort::into_midi_with_audio_capture`
+  provides a nonblocking writer for the instrument's stereo mix.
+- Add `Board::take_trs_midi` for raw MIDI input on UART1 with explicit overrun
+  reporting. Enable `embedded-io` for blocking reads or `midly` for decoded events.
+- Add opt-in battery sampling to both panel scanners. `battery_low()` reports
+  the low-battery warning with hysteresis.
+- Add `Power` to read the 5 V detector and on-chip charger flags, inspect the
+  boot reset cause, reboot normally and control the hardware watchdog.
+- Add opt-in `flash-storage` support for saving and restoring two small
+  application records. The `flash-store` example initializes its reserved
+  sectors with a default synth patch and MIDI phrase and restores saved
+  variations on later boots.
+- Add `storage::cpu1_checkpoint` so a running worker can cooperate with
+  CPU0 flash operations between jobs. The `flash-store-cpu1` example
+  checks timeout, patch readback and worker resumption.
+
+### Fixed
+
+- Return through the link register on an idle CPU1 flash checkpoint. This
+  avoids reloading the return address from SRAM on units prone to read errors.
+
+## 0.2.0 (2026-11-24)
+
+### Added
+
+- Add the opt-in `usb-midi-copy` feature and
+  `UsbPort::into_midi_with_dma_copy`. On a qualified FM-1, this unsafe
+  constructor keeps USB endpoint addresses fixed and copies packets through
+  private staging. The safe constructor still reports
+  `UsbError::DmaProtectionUnavailable` on AC791N.
+- Add `AsyncDisplay::fill_rect` for interrupt-driven RGB565 fills using one
+  panel window and the BSP's existing SRAM strip.
+- Add `audio::Stream::try_write_with_interval` to estimate how many DAC halves
+  elapsed before a refill and report ambiguous counts explicitly.
+- Add `Cpu0<T>` for passing an owned BSP peripheral between tasks on CPU0.
+  Access, extraction and drop check which core is executing.
+- Add the opt-in `cpu1-probe` boot example and linker support for a fixed
+  SRAM worker on CPU1.
+- Add `usb-dma-probe` and `usb-dma-stress` firmware support for measuring
+  EP1 OUT writes on a qualified board.
+- Add the opt-in `usb-window` example for measuring EP0 SETUP and EP1 OUT
+  writes across an internal SRAM boundary on a qualified board.
+  On the black FM-1, USB0 wrote the full packet and CRC past the slot-7
+  limit on all eight crossing trials.
+  [Probe protocol and black FM-1 evidence](../docs/usb-dma/window.md)
+
+### Changed
+
+- [BREAKING] `UsbPort::into_midi` now panics if the BSP cannot guarantee receive
+  DMA bounds and buffer ownership. Use `UsbPort::try_into_midi` to keep running
+  without USB. On AC791N it detaches USB0 and returns
+  `UsbError::DmaProtectionUnavailable` before arming receive DMA. Bench firmware
+  that upholds the port's DMA contract can start MIDI with
+  `unsafe { port.assume_midi_dma() }.into_midi(identity)`.
+
+### Fixed
+
+- Give EP0 and normal EP1 OUT separate, guarded 2 KiB receive buffers. On the
+  black FM-1, EP1 DMA wrote beyond the former 68-byte allocation. The maximum
+  write extent remains a board qualification requirement.
+  [Hardware measurements](../docs/usb-dma/README.md#fix-and-remaining-hardware-contract)
+- Acknowledge EP1 OUT during a diagnostic trial without reading the live
+  payload. Gate and retarget DMA, allow the old destination to drain, then
+  take the snapshot. Deferred acknowledgements and capture deadlines now
+  make progress even on a quiet bus.
+
+## 0.1.3 (2026-11-21)
+
+### Added
+- Add `usb_midi::UsbLog` behind the `usb-log` feature. It keeps complete ASCII
+  lines in a 44-byte buffer. The accompanying host tool reads a snapshot over USB-MIDI SysEx.
+
+### Fixed
+- Drop the unused waker outside the critical section when USB0 has already
+  signalled activity.
+- Give the USB controller buffers and the SPI display staging buffer an
+  explicit layout so their byte arrays start at the four-byte-aligned DMA address.
+
+## 0.1.2 (2026-11-21)
+### Added
+- Add typed front-panel scanning for buttons, piano keys, encoders, LEDs, and the
+  MASTER potentiometer. `TouchControls` reports strike velocity on all 27 piano
+  keys and polyphonic aftertouch on the lower 20.
+- Add bidirectional USB-MIDI 1.0 device support with host session tracking.
+  Enable `async-usb` to await USB0 interrupts.
+- Add buffered ST7789 rectangle writes, solid-color fills, and selectable SPI
+  clocks. Enable `async-display` to await SPI1 DMA completion or
+  `embedded-graphics` to draw directly to the LCD or into a framebuffer.
+- Add configurable audio DMA half-buffers of 1–256 stereo frames and
+  `Stream::try_write_with` to render when a half-buffer becomes available.
+- Expose the 24 MHz cycle counter through `time::cycles`, add an independent
+  TIMER2 alarm, and support 100 µs panel scans while preserving the 10 ms tick.
+
+### Fixed
+- Avoid reporting an SPI timeout when DMA completed while the caller was
+  preempted.
+
+## 0.1.1 (2026-11-20)
+### Added
+- `Board::take`, `Timers::on_interrupt`, and `time::ticks` for interrupt-driven
+  applications.
+- `AudioPort::into_stream` so an audio task can own its DMA stream.
+- Support both PLAY/STOP indicator colors with `PlayLed::set_color`.
+
+## 0.1.0 (2026-11-20)
+Initial release

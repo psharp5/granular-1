@@ -1,0 +1,135 @@
+name: fm1-bluetooth
+
+on:
+  pull_request:
+    paths: &fm1-bluetooth-paths
+      - 'fm1-bluetooth/**'
+      - 'fm1-audio/**'
+      - 'fm1-controls/**'
+      - 'fm1-graphics/**'
+      - 'fm1-rticx/**'
+      - 'rticx-pi32v2/**'
+      - 'rticx-pi32v2-macro/**'
+      - 'fm1/**'
+      - 'wl82-pac/**'
+      - 'fm1-cli/**'
+      - 'tools/ble-hercules/**'
+      - 'tools/ble-scan/**'
+      - Cargo.toml
+      - Cargo.lock
+      - '.cargo/**'
+      - .github/workflows/fm1-bluetooth.yml
+      - .github/workflows/pi32v2-build.yml
+  push:
+    branches: [main]
+    paths: *fm1-bluetooth-paths
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  RUSTFLAGS: -Dwarnings
+  RUSTDOCFLAGS: -Dwarnings
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # same runtime as v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --no-self-update
+      - run: cargo +stable test -p fm1-bluetooth --no-default-features --locked
+      - run: cargo +stable test -p fm1-bluetooth --no-default-features --features hci --locked
+      - run: cargo +stable test -p fm1-bluetooth --no-default-features --features hci-pairing --locked
+      - run: cargo +stable test -p fm1-bluetooth --no-default-features --features trouble --locked
+      # The host test dependencies also enable TrouBLE's central role.
+      - run: cargo +stable check -p fm1-bluetooth --no-default-features --features trouble-peripheral --locked
+      - run: cargo +stable test -p fm1-bluetooth --no-default-features --features trouble-peripheral --locked
+      - run: cargo +stable test -p fm1-bluetooth --locked
+      - run: cargo +stable test -p fm1-bluetooth --all-features --locked
+      - run: cargo +stable test -p fm1 --features bluetooth --lib --locked -- bluetooth
+      - run: cargo +stable test --manifest-path tools/ble-scan/Cargo.toml --locked
+      - run: cargo +stable test --manifest-path tools/ble-scan/Cargo.toml --locked --features connect
+      - run: cargo +stable test --manifest-path tools/ble-scan/Cargo.toml --locked --features midi
+      - run: cargo +stable test --manifest-path tools/ble-scan/Cargo.toml --locked --features encrypted
+      - run: cargo +stable test --manifest-path tools/ble-scan/Cargo.toml --locked --features peripheral --bin ble-peripheral
+      - run: cargo +stable test --manifest-path tools/ble-scan/Cargo.toml --locked --features rticx --bin rticx-ble-waveform
+      - name: Keep P-256 out of the MIDI monitors
+        run: |
+          cargo +stable tree --manifest-path tools/ble-scan/Cargo.toml --locked \
+            --features encrypted,peripheral,rticx --edges normal --prefix none > "$RUNNER_TEMP/ble-deps.txt"
+          if grep '^p256 v' "$RUNNER_TEMP/ble-deps.txt"; then
+            echo "The MIDI monitors do not use LE Secure Connections."
+            exit 1
+          fi
+
+  # Link the BSP radio driver and interrupt entry points into the monitor.
+  pi32v2:
+    uses: ./.github/workflows/pi32v2-build.yml
+    with:
+      script: tools/ble-hercules/build.sh
+      args: |
+        --features
+        proactive-pairing
+      artifact-name: ble-hercules
+      artifact-path: tools/ble-hercules/target/firmware/ble-hercules.fwsc
+
+  # Link the published TrouBLE host with the WL82 observer and app runtime.
+  scan:
+    uses: ./.github/workflows/pi32v2-build.yml
+    with:
+      script: tools/ble-scan/build.sh
+      artifact-name: ble-scan
+      artifact-path: tools/ble-scan/target/firmware/ble-scan.fwsc
+
+  connect:
+    uses: ./.github/workflows/pi32v2-build.yml
+    with:
+      script: tools/ble-scan/build.sh
+      args: |
+        --features
+        connect
+      artifact-name: ble-connect
+      artifact-path: tools/ble-scan/target/firmware/ble-scan.fwsc
+
+  midi:
+    uses: ./.github/workflows/pi32v2-build.yml
+    with:
+      script: tools/ble-scan/build.sh
+      args: |
+        --features
+        midi
+      artifact-name: ble-midi-input
+      artifact-path: tools/ble-scan/target/firmware/ble-scan.fwsc
+
+  encrypted:
+    uses: ./.github/workflows/pi32v2-build.yml
+    with:
+      script: tools/ble-scan/build.sh
+      args: |
+        --features
+        encrypted
+      artifact-name: ble-midi-encrypted
+      artifact-path: tools/ble-scan/target/firmware/ble-scan.fwsc
+
+  rticx:
+    uses: ./.github/workflows/pi32v2-build.yml
+    with:
+      script: tools/ble-scan/build.sh
+      args: --rticx
+      artifact-name: rticx-ble-waveform
+      artifact-path: tools/ble-scan/target/firmware/rticx-ble-waveform.fwsc
+
+  peripheral:
+    uses: ./.github/workflows/pi32v2-build.yml
+    with:
+      script: tools/ble-scan/build.sh
+      args: --peripheral
+      artifact-name: ble-midi-peripheral
+      artifact-path: tools/ble-scan/target/firmware/ble-peripheral.fwsc

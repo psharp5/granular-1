@@ -1,0 +1,44 @@
+[package]
+name = "fm1-bluetooth"
+version = "0.2.0-pre"
+edition = "2024"
+rust-version.workspace = true
+description = "Bluetooth Low Energy stack with MIDI support in safe, no_std Rust for the M-VAVE FM-1"
+license = "MPL-2.0 AND Apache-2.0"
+repository = "https://github.com/fm1-rust/fm1-rust"
+keywords = ["bluetooth", "fm1"]
+categories = ["embedded", "no-std"]
+
+[features]
+default = ["fm1"]
+fm1 = ["dep:fm1", "dep:heapless"]
+hci = ["dep:bt-hci", "dep:embedded-io"]
+hci-pairing = ["hci"]
+trouble = ["hci", "dep:trouble-host", "trouble-host/central"]
+trouble-peripheral = [
+    "hci",
+    "dep:embassy-sync",
+    "dep:heapless",
+    "dep:trouble-host",
+    "trouble-host/peripheral",
+]
+
+[dependencies]
+fm1 = { workspace = true, features = ["bluetooth"], optional = true }
+heapless = { version = "0.9.4", default-features = false, optional = true }
+aes = { version = "0.9.4", default-features = false }
+ccm = { version = "0.6.1", default-features = false }
+bt-hci = { version = "0.10.1", default-features = false, optional = true }
+embedded-io = { version = "0.7.1", default-features = false, optional = true }
+embassy-sync = { version = "0.8", default-features = false, optional = true }
+trouble-host = { version = "0.8.0", default-features = false, features = ["gatt"], optional = true }
+
+[target.'cfg(not(target_os = "none"))'.dev-dependencies]
+trouble-host = { version = "0.8.0", default-features = false, features = ["central", "scan", "gatt", "default-packet-pool"] }
+embassy-time = { version = "0.5.2", default-features = false }
+embassy-time-driver = { version = "0.2.3", default-features = false }
+critical-section = { version = "1.2", features = ["std"] }
+zmidi-ble = "=0.1.0-alpha.1"
+
+[lints]
+workspace = true

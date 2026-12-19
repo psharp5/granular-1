@@ -1,0 +1,1028 @@
+# `fm1`: Board Support Package for the M-VAVE FM-1
+
+[![crates.io][crate-badge]][crate]
+[![docs.rs][docs-badge]][docs]
+[![Build status][ci-badge]][ci]
+[![Project Chat][chat-image]][chat-link]
+
+A `no_std`, allocation-free board support package for the M-VAVE FM-1.
+Pass a function of type `fn(fm1::Board) -> !` to `fm1::entry!`. Startup sets
+up the CPU0 stacks, initializes RAM and hands the application exclusive
+ownership of the board peripherals. The application supplies its panic handler.
+
+```rust,no_run
+use fm1::{Board, embedded_hal::{delay::DelayNs, digital::StatefulOutputPin}};
+
+fm1::entry!(app);
+
+fn app(mut board: Board) -> ! {
+    loop {
+        let Ok(()) = board.panel.led().toggle();
+        board.timers.delay_ms(500);
+    }
+}
+```
+
+With an external runtime, acquire the peripherals once with `Board::take()`
+in its CPU0 initializer. This starts the timers and leaves interrupt setup to
+the caller. Bind TIMER5 and call `board.timers.on_interrupt()` in its handler
+to maintain the tick count. [The FM-1 RTICX crate][fm1-rticx] uses this
+entry path.
+
+## Board peripherals
+
+Board startup claims [`wl82-pac`](../wl82-pac/) once on CPU0. Let the
+BSP make that claim. Calling `wl82_pac::take()` first prevents the board
+from starting. Move the board fields into their tasks. For example,
+`board.display` owns SPI1 and `board.timers` owns TIMER2, TIMER4, and
+TIMER5. Taking an alarm moves TIMER2 out of the clock driver. With
+`bluetooth` enabled, `board.bluetooth` owns the BLE baseband and RNG.
+
+The display and codec share GPIO port C. Startup separates the display
+lines (PC7 through PC10) from the audio lines (PC0, PC1, PC2, and PC6).
+Each driver configures its pins only when started. The SPI1 driver owns
+the chip select and data/command outputs across DMA transfers, including
+when a caller drops an asynchronous wait.
+
+The PAC also describes peripherals whose drivers still use the existing
+MMIO paths. The BSP reserves those blocks too. In particular, neither
+the DMA priority block nor the DCP copy engine is available as a spare
+DMA channel. The [register notes](../wl82-pac/README.md) document the
+sources and remaining uncertainties.
+
+`fm1::identity::chip_id()` reads the full WL82 register. For m-bootloader,
+compare `identity::bootloader()?.board` with `identity::FM1_BOARD` and use
+`version()` for the optional build string. A direct boot can leave a stale
+[identity record][loader-spec] in SRAM. Neither observation qualifies a unit
+for DMA. `identity::core_id()` reports the executing core. All three hardware
+queries return `None` on the host.
+
+| Handle | Interface |
+| --- | --- |
+| `board.panel` | Borrow the PLAY/STOP indicator as an `OutputPin` or `StatefulOutputPin`. Its `set_color` method selects amber (default) or green. Sampling the active-low button briefly blanks the indicator and restores its color and on/off state. |
+| `board.panel.into_controls()` | Scan 14 panel buttons, 27 piano keys and their indicators, seven encoders, both PLAY/STOP LED channels, and the 10-bit MASTER potentiometer. |
+| `board.panel.into_touch_controls()` | Scan the same panel with per-key strike velocity and polyphonic aftertouch. |
+| `board.panel.into_matrix()` | Select one of 11 columns, sample six switch rows or drive the four LED rows. The application controls scan timing and debounce. |
+| `board.timers` | TIMER4 provides a 24 MHz cycle counter and `DelayNs`. TIMER5 counts 10 ms ticks. `take_alarm()` hands out the independent TIMER2 countdown once. |
+| `board.display.init()` | Initialize the 240 × 240 ST7789 LCD. `write_rect` sends big-endian RGB565 pixels by DMA. `write_rect_buffered` lets drawing overlap the last transfer, `flush` waits for it, and `fill_rect` repeats a solid color from SRAM. |
+| `board.headphones` | Read the raw PB5 jack switch with `is_inserted()` or `InputPin`. |
+| `board.take_power()` | Read the 5 V detector, charger and boot reset flags. Arm or feed the watchdog and reboot the instrument. For battery level, enable PB1 sampling on either panel scanner. |
+| `board.take_trs_midi()` | Receive raw MIDI bytes from the TRS input. Optional features provide a `midly` event adapter and blocking `embedded-io` reads. |
+| `board.bluetooth` | With the `bluetooth` feature, start the WL82 radio once per boot. |
+| `board.take_storage()` | With `flash-storage`, save and restore independent byte records. The default layout holds two records of up to 3,584 bytes each. |
+| `board.take_usb()` | Acquire the idle port. Use `try_into_midi(identity)` when USB is optional or `into_midi(identity)` when startup failure should panic. |
+| `board.audio.start()` | With the `audio` feature, stream signed Q23 stereo samples to the DAC through ALNK0. Use `into_stream()` to move ownership into an interrupt task. Dropping the stream stops DMA. |
+
+By default audio consumes 256 stereo frames about every 5.8 ms at the stock clock rate
+of 24 MHz / 544. `start_with_frames` and `into_stream_with_frames` select a
+smaller DMA half at startup. Submit a prepared block with `try_write`, or use
+`try_write_with` to render when the next half becomes available. A long blocking
+LCD transfer can miss the refill deadline and cause old samples to repeat.
+`Refill::Late` reports a missed deadline during preparation or copying.
+Use `try_write_with_interval` when the application also needs to know how
+many DAC halves elapsed between refills. The callback can use that count
+to skip expired audio before it prepares the released half.
+
+Supply your application's USB vendor ID, product ID and descriptor strings
+to either safe constructor. On the current AC791N BSP, `try_into_midi` returns
+`UsbError::DmaProtectionUnavailable` and leaves USB detached. The instrument
+can continue playing locally. `into_midi` panics on the same error.
+
+Bench firmware with an independently qualified board and host can still use
+`unsafe { port.assume_midi_dma() }.into_midi(identity)`. The bench must
+establish receive bounds and CPU ownership for both EP0 and EP1, including
+after reset or host replacement.
+[Measurements and bench qualification](../docs/usb-dma/README.md#qualifying-normal-midi-on-the-fm-1)
+
+On a qualified FM-1, the `usb-midi-copy` feature also provides
+`unsafe { port.into_midi_with_dma_copy(identity) }`. USB0 keeps its endpoint
+addresses, and the WL82 copy engine moves packets to and from private staging.
+The board integration supplies the USB write bound and exclusive use of a copy
+engine whose completion retires its memory accesses. See the
+[hardware measurements and activation contract](https://github.com/fm1-rust/fm1-rust/blob/741339e6a254c68831ab417e4031595b611fd28a/docs/usb-dma/copied-midi.md).
+
+With `async-usb`, bind
+`fm1::usb_midi::on_usb0_interrupt` to CPU0's USB0 controller interrupt (IRQ 9)
+and call `device.wait_for_activity(&mut delay).await` in the owning task.
+The `embedded_hal_async::delay::DelayNs` provider handles attachment and retry.
+After a wake, check `device.session()`, receive packets, and retry pending sends.
+The owning task can also copy `device.status()` to a display task. It reports
+the current enumeration stage, bus resets and retries, the last SETUP and
+rejected request, and the register that last timed out. Reading the snapshot
+performs no I/O, so a display can diagnose attachment before a host opens the
+MIDI log.
+The task can also wake on locally produced output. The driver checks the two
+trailing SRAM guards during service and every 100 ms while waiting for an IRQ.
+An intact guard keeps that wait pending. A changed guard or an observed
+oversized normal packet count detaches USB0 and invokes the panic handler.
+
+With `usb-midi-copy`, a panic handler can read `usb_midi::copy_fault()`
+without borrowing the device. It records the first failure and its original
+register value, calibration pattern, or guard offset. On CPU0,
+`copy_fault_status()` samples the live DMA control register after detach
+and issues the receive barrier on a clean completion. Even a late completion
+leaves the buffers quarantined. The report lasts
+until reset. Applications own any persistent crash record.
+
+### USB-MIDI SysEx
+
+Feed packets in order to `usb_midi::SysEx::<N>::push`. Capacity and returned
+frames include F0 and F7. Interleaved clock packets leave a partial message
+intact. Reset the receiver and drop pending replies when the USB session changes.
+The updater and USB log share the cable-zero packet format.
+
+```rust
+use fm1::usb_midi::{PacketBuffer, SysEx, SysExPackets};
+
+let frame = [0xf0, 0x7d, 1, 0xf7];
+let mut tx = SysExPackets::new(&frame).unwrap();
+let mut rx = SysEx::<4>::new();
+let mut buffer = PacketBuffer::default();
+// A busy endpoint can accept only a prefix. Retry from the same iterator.
+assert_eq!(tx.send_with(&mut buffer, |_| 1), 1);
+assert_eq!(rx.push(buffer[0]), None);
+assert_eq!(rx.push(tx.next().unwrap()), Some(frame.as_slice()));
+```
+
+For a task that owns a reply across polls, encode directly into
+`SysExTx<N>`. A busy endpoint leaves the pending bytes intact. While
+`frame_open()` is true, defer other messages on the cable except real-time
+events. Call `reset()` on a session change.
+
+```rust
+use fm1::usb_midi::{PacketBuffer, SysExTx};
+
+let mut tx = SysExTx::<64>::new();
+assert!(tx.try_encode(|out| {
+    out[..4].copy_from_slice(&[0xf0, 0x7d, 1, 0xf7]);
+    4
+}));
+let mut buffer = PacketBuffer::default();
+tx.send_with(&mut buffer, |_| 1);
+assert!(tx.frame_open());
+tx.send_with(&mut buffer, |packets| packets.len());
+assert!(!tx.pending());
+```
+
+### Stereo USB audio capture
+
+The `usb-audio-capture` feature adds a UAC1 audio input alongside the normal
+USB MIDI bulk endpoints. On qualified hardware, pass static `CaptureBuffer`
+storage to `UsbPort::into_midi_with_audio_capture`. Use the returned MIDI
+device normally and give the `CaptureWriter` to the renderer. Its
+`write_q23` method accepts interleaved left/right frames and never waits for
+USB. The host receives signed little-endian 16-bit PCM at nominal 44.1 kHz.
+
+USB0 uses EP4 IN for one isochronous packet per millisecond. Service USB0
+interrupts promptly or poll faster than 1 kHz. The 384-frame CPU FIFO absorbs
+DAC blocks. Packet sizes follow the FM-1 clock and adjust with FIFO occupancy
+for drift between the FM-1 and host. Opening, closing or resuming the stream
+discards stale audio. Hardware DMA reads a separate permanent TX buffer.
+The constructor documents the extra EP4 and copy-engine requirements.
+
+On the tested black board revision, the `usb-audio` example plays a 441 Hz
+tone on the left and an 882 Hz tone on the right through headphones and USB.
+Select **FM-1 Stereo Test** as a recording input. Press PLAY for download mode.
+
+### TRS MIDI input
+
+Claim `board.take_trs_midi()` before moving board fields into tasks. UART1
+receives on PH8 at 31,250 baud. `try_read(&mut bytes)` returns up to 32 bytes
+in wire order. For a nonempty buffer, `Ok(0)` means no bytes are ready. The raw
+interface preserves every byte, including running status, real-time and SysEx
+bytes. It also implements `embedded_hal_nb::serial::Read<u8>`. With the
+`embedded-io` feature, `rx.blocking()` implements `Read` and `ReadReady`.
+
+Service the receiver every few milliseconds. UART1 writes into 256 bytes of
+private SRAM. The BSP latches the count when eight bytes have arrived or the
+line has been quiet for 1.25 ms. Up to seven in-flight bytes are reserved.
+It rechecks the backlog after copying so a preempted reader can detect a lap
+before returning data. If the count is ambiguous or unread bytes exceed that
+budget, `RxError::Overrun` discards the backlog and restarts reception.
+Consumers can then release any notes held by this input and reset their parser.
+
+Enable `fm1/midly` for `rx.into_midly()`. Its `read_events` method feeds
+borrowed `midly::live::LiveEvent` values to a callback. The parser retains
+running status across reads and clears it on overrun. It uses a 16-byte
+SysEx payload buffer. Applications handling larger dumps can stream the
+bytes through the raw interface. Channel assignments and Note On velocity
+zero handling belong to the application.
+
+Build `./fm1/scripts/build-example.sh rticx-trs-midi` for the LCD diagnostic.
+Connect a MIDI source to the physical input, play a note, and release it.
+**NOTE OFF** should advance even if the sender sends no subsequent notes.
+The display also counts control changes, timing clocks and overruns.
+The FM-1's PLAY button returns to download mode.
+
+[Felucca UART1 setup](https://github.com/hugelton/felucca-bsp/blob/fc4284018dc845895081c8f8e740cc207cf4b584/chip/fm1_uart.h) ·
+[FM-1 receive count observation](https://github.com/zvenson/dxsloop/blob/8c1035b79d860edcb6f23556910206332669dac8/firmware/src/midi_uart.c#L10-L16)
+
+### Bluetooth LE radio
+
+The `bluetooth` feature exposes the WL82 radio through `fm1::bluetooth`.
+The BSP handles calibration, DMA, and CPU0 interrupts 29 and 45. Protocol
+implementations supply a `Handler` and use `Storage` for its state.
+The BSP has no dependency on a Bluetooth protocol stack.
+
+For a custom handler, pass a `Scan` configuration to `Radio::scan_start`.
+Pass complete advertising and scan response packets to `Radio::adv_start`.
+Each slice includes the two-byte header and six-byte address. Return
+`Some(&scratch[..len])` from `Handler::transmit` for a complete data packet
+or `None` if the queue is empty. The driver checks the header length before
+copying the payload into DMA storage.
+
+Radio delays and timestamps use the free-running 24 MHz TIMER4 counter.
+They are independent of the TIMER5 panel scan rate. At startup the radio
+clears bits 15 and 14 of `CLOCK.CLK_CON1` with the same interrupt-masked
+update used by the USB and UART drivers. The mask follows the existing
+WL82 startup sequence. Other settings of these bits remain unverified.
+
+The radio measures a fresh trim record in SRAM at startup. Its 64-byte
+payload is followed by a little-endian CRC-16/XMODEM checksum and two
+reserved bytes. The record tests use fixed inputs and outputs from the
+previous encoder so they run without RF hardware.
+
+For BLE MIDI, add [`fm1-bluetooth`][ble-stack] with its default `fm1`
+feature. This enables `fm1/bluetooth` and provides the `BluetoothExt`
+trait for `board.bluetooth`. Link XIP firmware with `-Tfm1.ld -Tfm1-xip-ram.x`.
+Call any `board.take_*` methods you need before moving `board.bluetooth`,
+since those methods borrow the whole board. Start the radio on CPU0 before
+launching CPU1 or streaming audio. Startup consumes the only Bluetooth port.
+The radio stays reserved until reset, even if startup fails or you drop
+the running handle.
+
+Run `cargo test --locked -p fm1 --features bluetooth --lib -- bluetooth`
+on the host. Use the [Hercules monitor][ble-monitor] to check MIDI input,
+encryption, and reconnection on the FM-1.
+
+### Battery and charging
+
+Call `enable_battery()` on `Controls` or `TouchControls`, then read
+`scan.battery_raw()` from completed sweeps. The scanner samples the battery
+divider on PB1 (SARADC channel 3) about every 100 ms. A successful sample is
+an uncalibrated count from 0 to 1023. `None` means no result yet or the latest
+conversion timed out. The touch scanner uses a lamp-only slot and the digital
+scanner borrows one column interval between MASTER conversions.
+
+Use `scan.battery_low() == Some(true)` to display **LOW BATTERY**. The warning
+starts at the last bar of the FM-1 gauge. Its nominal two-bar boundary is 561
+counts. Once a state is known, three consecutive readings below 557 assert the
+warning and three at or above 565 clear it. A missed sample breaks the run and
+leaves a confirmed warning on. A healthy reading becomes unknown after a timeout.
+The warning works with the USB stack detached and requires no P33 reads.
+
+Claim `board.take_power()` before moving the panel into its task. From a
+low-priority task, call `power.supply_status()` to read the P33 5 V detector,
+charger enable and charge-full flag. `status.is_charging()` reports the
+on-chip charger's indication. In one black FM-1 test the flags read clear and
+cycling USB produced no visible change. A separate board-level charger can
+operate independently of P33. A busy or timed-out P33 read returns an error.
+Sampling supply status only reads the power-management registers.
+
+Build `./fm1/scripts/build-example.sh rticx-battery` for the LCD diagnostic.
+It shows **BATTERY OK** or **LOW BATTERY** above the live ADC value. Hold HOME
+to preview the warning, then release it to see the live status again. A real
+warning takes priority over the preview. The other rows show the chip's power
+flags, MASTER and the lowest F key. Press PLAY to enter download mode.
+
+[FM-1 battery divider](https://github.com/hugelton/felucca-bsp/blob/fc4284018dc845895081c8f8e740cc207cf4b584/boards/fm1/fm1_adc.h) ·
+[fm1-base gauge thresholds](https://github.com/charlesvestal/fm1-base/blob/8820d6f4909e6fcd1f5d068f32598af077c27cf4/device/plat_fm1.c#L45-L63) ·
+[P33 read protocol](https://github.com/hugelton/felucca-bsp/blob/fc4284018dc845895081c8f8e740cc207cf4b584/chip/fm1_sys.h) ·
+[AC79 SDK charger flags](https://gitee.com/Jieli-Tech/fw-AC79_AIoT_SDK/blob/d179b4484759423312073f5fbb232501aa491047/include_lib/driver/cpu/wl82/asm/p33.h#L664-L700) ·
+[fm1-base charging indication](https://github.com/charlesvestal/fm1-base/blob/8820d6f4909e6fcd1f5d068f32598af077c27cf4/device/plat_fm1.c#L64-L75)
+
+### Reset and watchdog
+
+`power.reset_cause()` returns the raw system reset flags and the P33 flags
+captured at board startup. `power_on()`, `watchdog()` and `software()` decode them. If P33
+could not be read, its flags are unavailable and the system flags are still
+reported. `power.reboot()` restarts the installed firmware. PLAY can still
+request the bootloader through `fm1::enter_download_mode()`.
+
+Call `power.arm_watchdog(WatchdogTimeout::Sec2)` to allow two seconds between
+feeds. A WaveGraph-style supervisor can feed after CPU0 receives a completed
+CPU1 render job. Allow for intentional worker parking when saving to flash.
+Dropping `Power` leaves the watchdog running. Call `disarm_watchdog()` to stop it.
+
+Build `./fm1/scripts/build-example.sh watchdog` for the two-core diagnostic.
+Press and release SAVE for a normal reboot. REC feeds for longer than one
+watchdog period, then stalls CPU1 while CPU0 continues. The next boot shows
+the reset flags. PLAY returns to download mode. The test starts only on REC.
+
+[Felucca's watchdog and reset sequence](https://github.com/hugelton/felucca-bsp/blob/fc4284018dc845895081c8f8e740cc207cf4b584/chip/fm1_sys.h#L156-L223)
+
+### Flash storage
+
+Enable `fm1/flash-storage` and add `-C link-arg=-Tfm1-storage.x` alongside
+`-Tfm1.ld` or `-Tfm1-assets.ld`. The default layout reserves physical
+`0xD8000..0xDC000` for two independent 3,584-byte records. An application
+can choose the number of slots and the number of 4 KiB sectors per copy.
+The linker reserves two copies of each slot, growing the partition down from
+`0xDC000`. The complete application, including initialized RAM and aligned
+assets, must fit below it. The driver checks the installed image extent and
+the flash mapping at boot. The reservation adds no bytes to the install image.
+
+| Linker settings | Partition | Payload per slot |
+| --- | --- | ---: |
+| Defaults (2 slots, 1 sector per copy) | `0xD8000..0xDC000` (16 KiB) | 3,584 bytes |
+| 1 slot, 4 sectors per copy | `0xD4000..0xDC000` (32 KiB) | 15,872 bytes |
+| 3 slots, 2 sectors per copy | `0xD0000..0xDC000` (48 KiB) | 7,680 bytes |
+
+For the single-bank layout, pass
+`-C link-arg=--defsym=__fm1_storage_slots=1` and
+`-C link-arg=--defsym=__fm1_storage_copy_sectors=4` with the linker scripts.
+`store.slot_count()` and `store.max_len()` report the linked capacities.
+For a sequencer, several clips can share one serialized bank and one atomic
+SAVE. Grouping clips into separate slots makes those groups independently
+replaceable. The application chooses the encoding and when to save.
+
+```rust,no_run
+# #[cfg(feature = "flash-storage")]
+# fn example(board: &fm1::Board) -> Result<(), fm1::storage::Error> {
+let mut port = board.take_storage().ok_or(fm1::storage::Error::Busy)?;
+// SAFETY: this single-core BSP image links fm1-storage.x and the standard CRT.
+// Its only DMA clients are the BSP's SRAM-backed audio and display drivers.
+// It installs no unmaskable handlers or other clients of SPI0.
+let mut store = unsafe { port.open(*b"SYN1") }?;
+let patch = [1, 2, 12, 48]; // application format v1, waveform, attack, release
+store.save(0, &patch)?;
+store.save(1, &[0x90, 60, 100, 0x80, 60, 0])?;
+let mut restored = [0; 32];
+assert_eq!(store.load(0, &mut restored)?, Some(patch.len()));
+assert_eq!(&restored[..patch.len()], &patch);
+# Ok(()) }
+```
+
+Use a stable four-byte owner ID and encode the application's own version.
+`load` returns `None` for two blank copies and `Some(0)` for a saved empty
+record. Each copy uses its first 256-byte page for the
+owner, format, slot and geometry, and its last page for the commit. All
+intervening pages carry payload. A save verifies the payload
+before writing the commit. CRC-32/ISO-HDLC covers the payload, the 12-byte
+owner tag and the first 12 bytes of the commit, in that order. A load
+validates both copies and checks the actual bytes copied to the caller. An
+unchanged save performs zero writes. Each slot commits independently. This format is intended
+for explicit user saves and alternates writes between the two copies.
+
+The journal format is `F1S2`. Records from `F1S1` (fm1 0.2.1) or a different
+geometry are unrecognized. Applications can call `reclaim` and seed defaults
+when intentionally switching layouts. Reflashing just the application leaves
+a valid bank in place. A factory-reset installer must explicitly replace its
+reserved sectors.
+
+Other firmwares may already use these addresses, including for samples.
+Ordinary saves require blank or recognized copies. A usable copy can still
+be read if the other copy is foreign. `reclaim(slot)` explicitly erases
+unrecognized copies in that pair and preserves valid copies for this owner.
+A power cut during erase or the ownership tag can also require reclamation
+before the next save. With a previously committed record, loading it needs
+no cleanup.
+
+The native driver supports the P25Q80 and UC25HQ80 on the stock 1 MiB FM-1.
+It does all data reads through raw SPI0 and stages each program page in SRAM,
+so the source slice may live in flash. It masks both CPU0 interrupt enables,
+checks the peer's RUN/HOLD state for each transaction, and runs the command
+and flash BUSY polling from SRAM. If it loses SPI completion or cannot establish
+that a write finished, it resets from SRAM. The board integration owns the
+remaining DMA and exception exclusion contract on `StoragePort::open`.
+On a dual-core image, call `fm1::storage::cpu1_checkpoint()` in the CPU1
+worker before polling for a new job, including while it waits for CPU0
+initialization. An in-flight job can publish its result first. CPU0 masks
+its interrupts and waits up to 5 ms per raw transfer for CPU1 to park in
+SRAM. Even `open()` or `load()` can spend this interval waiting and return
+`Error::Busy` before issuing a flash command. This exceeds the
+[2.90 ms audio refill interval](../fm1-rticx/README.md) at 128 stereo frames.
+A held peer needs no handshake.
+The checked BSP bootstrap retains its live reply until it has verified a hardware
+hold. While that reply is present, every flash transfer requires a checkpoint,
+regardless of how the CPU1 control register reads.
+CPU0 releases a parked peer after restoring the controller and pins on each
+raw transfer. A load or save can contain several transfers, and an erase keeps
+interrupts masked while the flash is busy. Schedule storage operations when
+audio can be paused.
+
+The two cores each write one aligned word in shared on-chip SRAM. CPU0
+withdraws its request on timeout. CPU1 withdraws its acknowledgment and
+rechecks the request in SRAM before restoring interrupts or returning to
+its caller. This closes the race between a late acknowledgment and an
+immediate retry. Entry requires an exact request word. Release requires an
+exact zero, several bit changes away from that request. Both cores use atomic
+SRAM word accesses and the pi32v2 synchronization instructions. An idle poll returns
+through the link register so a [CPU1 SRAM misread](https://github.com/charlesvestal/fm1-x0x/issues/10)
+cannot change its return address. Felucca's [CPU1 idle protocol](https://github.com/hugelton/felucca-bsp/blob/fc4284018dc845895081c8f8e740cc207cf4b584/docs/FLASH.md#cpu1-and-ram-only-execution)
+keeps its worker in SRAM between jobs and checks an idle flag at flash entry.
+The FM-1 Rust worker can run its idle loop from XIP, so it acknowledges each
+park request from SRAM.
+
+Build `fm1/scripts/build-example.sh flash-store-cpu1` to exercise both
+paths on the board. CPU0 first gives the worker `0x00200000`, a value some
+FM-1s have read from a zero word on CPU1. The worker acknowledges that it is
+still withholding checkpoints. **Busy check passed** and **SRAM park verified**
+exercise the production gate with flash still mapped, before and after CPU0
+sends the exact enable command. SAVE writes a variation of the original demo
+patch in slot 0, reads it back, and dispatches a fresh job. **Saved - CPU1
+resumed** means that job completed. The diagnostic accepts an empty slot or
+an existing demo patch and never calls `reclaim`. All results appear on the LCD.
+`B`, `N` and `P` are hexadecimal boot, refusal and cooperative results.
+Expect `B=01 N=13 P=11`. A skipped phase shows `--`.
+
+Build `fm1/scripts/build-example.sh flash-store` for an on-device check.
+On first boot after installation the example erases unrecognized sectors in
+physical `0xD8000..0xDC000` (16 KiB). This can erase data left by other
+firmware. It seeds each slot that lacks a valid demo record with Variation A.
+Existing valid demo saves survive a reboot or reflash of this example. Once
+both slots are initialized, a normal boot performs no erase or program.
+The defaults live in the application image, so provisioning needs no padding
+or writes to the flash between the application and its records.
+
+From Variation A, press SAVE once and wait for **Saved and verified**.
+Power-cycle to see Variation B restored for both the patch and the MIDI
+phrase. PLAY enters download mode. The storage driver has been exercised
+in emulation. Physical reboot retention and erase latency still need
+measurement on an FM-1.
+
+Design references include the [M-VAVE SDK flash contract][mvave-flash], its
+[staged project records][mvave-project], the [Felucca BSP flash driver][felucca-flash],
+[fm1-base storage][fm1-base-storage] and [Embassy's RP flash exclusion][embassy-flash].
+
+[mvave-flash]: https://github.com/m-vave/fm1_open/blob/4c7496daac04a95ff10d1afdcc8f9ead2dbabc41/sdk/include/fm1.h#L141-L167
+[mvave-project]: https://github.com/m-vave/fm1_open/blob/4c7496daac04a95ff10d1afdcc8f9ead2dbabc41/app/project.c
+[felucca-flash]: https://github.com/hugelton/felucca-bsp/blob/fc4284018dc845895081c8f8e740cc207cf4b584/chip/fm1_flash.h
+[fm1-base-storage]: https://github.com/charlesvestal/fm1-base/blob/8820d6f4909e6fcd1f5d068f32598af077c27cf4/device/storage.c
+[embassy-flash]: https://docs.rs/crate/embassy-rp/0.10.0/source/src/flash.rs
+
+### USB debug log
+
+Enable the `usb-log` feature to keep short, printable ASCII lines in a
+`usb_midi::UsbLog`. Recording only writes to RAM. The USB owner passes each
+received batch to the log and can process those same events as usual.
+
+```rust
+# #[cfg(feature = "usb-log")]
+# fn example(usb: &mut fm1::usb_midi::MidiDevice) -> ! {
+use fm1::usb_midi::{PacketBuffer, UsbLog};
+
+let mut log = UsbLog::new();
+log.record("voice started").expect("short ASCII line");
+let mut rx = PacketBuffer::default();
+loop {
+    usb.poll();
+    let events = usb.receive(&mut rx);
+    log.service(usb, events);
+    // Handle application MIDI from `events` here.
+}
+# }
+```
+
+A snapshot fits in one USB transfer and retains the newest 44 bytes of complete
+lines, including newlines. One record can contain up to 43 printable bytes.
+Call `service` even with empty input to retry a busy endpoint. The reader
+sends `F0 7D F7` on cable zero and prints the text between `F0 7D 01` and
+`F7`. Reading preserves the history. From the workspace root, run
+`cargo run -q -p fm1-cli -- log`. To restrict discovery to a custom MIDI port
+name, pass `--port "WaveGraph"` to [`fm1 log`][usb-log-reader].
+
+## Asynchronous LCD writes
+
+Enable `async-display` on `fm1` or `fm1-rticx` and call
+`fm1::display::on_spi1_interrupt()` from the CPU0 SPI1 handler.
+Borrow the LCD with `lcd.as_async(&mut delay)?`, where `delay` implements
+`embedded_hal_async::delay::DelayNs`. The RTICX TIMER5 handle provides
+`timer.clock()` for this purpose. Other runtimes must supply a
+`critical-section` implementation for the interrupt and task.
+
+`write_rect_buffered(...).await?` copies the pixels into the BSP's SRAM and
+leaves the last strip in flight. Prepare the next rectangle while it sends,
+then call `flush().await?` after the final rectangle. The timer wakes the task
+if SPI1 stalls for 50 ms. See the [RTICX waveform example][waveform-example].
+
+For a solid color, call `writer.fill_rect(x, y, width, height, rgb565).await?`.
+SPI1 replays one strip from the BSP's SRAM across a single panel window.
+The future completes after the last pixels are sent. Cancelling can leave a
+partial rectangle on screen. A subsequent fill or write waits for the pending
+strip before using the buffer again.
+
+## Drawing with embedded-graphics
+
+Enable the optional `embedded-graphics` feature on `fm1` or `fm1-rticx`.
+`fm1::display::graphics` re-exports `embedded_graphics` and `mipidsi`.
+Both drawing paths use the BSP's SPI1 DMA strip and work without a heap.
+
+Use `init_mipidsi` to draw directly to the 240 × 240 panel. It returns a
+`mipidsi::Display` using the upstream `mipidsi::models::ST7789`. Each draw
+finishes its transfer before returning.
+
+```rust,no_run
+# #[cfg(feature = "embedded-graphics")]
+# fn draw(mut board: fm1::Board) {
+use fm1::display::SpiClock;
+use fm1::display::graphics::embedded_graphics::{pixelcolor::Rgb565, prelude::*};
+
+let mut lcd = board.display.init_mipidsi(SpiClock::Div1, &mut board.timers).unwrap();
+lcd.clear(Rgb565::BLACK).unwrap();
+Pixel(Point::new(24, 5), Rgb565::GREEN).draw(&mut lcd).unwrap();
+# }
+```
+
+To overlap drawing and transfer, use the native `Display` with a caller-sized
+`Framebuffer<W, H>`. It stores two bytes per pixel and tracks the first and last
+dirty rows. A full-screen canvas uses 115,200 bytes of pixel storage and belongs
+in static RAM. The example sends one 96-pixel row at panel y = 37. A second write
+without further drawing sends nothing. Call `mark_all_dirty()` for an initial
+full repaint or when moving the canvas.
+
+```rust,no_run
+# #[cfg(feature = "embedded-graphics")]
+# fn draw(lcd: &mut fm1::display::Display) -> Result<(), fm1::display::Error> {
+use fm1::display::graphics::{
+    Framebuffer,
+    embedded_graphics::{pixelcolor::Rgb565, prelude::*},
+};
+
+let mut meter = Framebuffer::<96, 12>::new();
+Pixel(Point::new(24, 5), Rgb565::GREEN).draw(&mut meter).unwrap();
+lcd.write_framebuffer_buffered(8, 32, &mut meter)?;
+// The meter can be redrawn while SPI1 sends the copied pixels.
+lcd.flush()
+# }
+```
+
+## Panel controls
+
+The BSP splits PA once at startup. The two cascaded 74HC595 shift
+registers own their data, clock, and latch pins through `embedded-hal`
+`OutputPin`. Converting `Play` into a matrix or scanner moves that same
+selector. The scanner keeps the multiplexed switch, LED, and touch lines
+together because it changes their electrical roles during a sweep.
+
+Pass a desired `Leds` value to `Controls::scan` every 100 µs. Each completed
+11-column sweep yields an owned `Scan`. Use `is_down` for held switches,
+`pressed` and `released` for edges, or iterate over `events()` to dispatch
+changes. Process every completed scan when counting presses or encoder motion.
+
+```rust
+use fm1::panel::{Button, Controls, Encoder, Leds, PlayLedState};
+
+fn scan_column(controls: &mut Controls, leds: &mut Leds, cutoff: &mut i32) {
+    let Some(scan) = controls.scan(leds) else { return };
+    *cutoff = cutoff.saturating_add(i32::from(scan.encoder_delta(Encoder::Knob1)));
+    if scan.pressed(Button::Rec) {
+        leds.toggle(Button::Rec);
+    }
+    if scan.pressed(Button::Play) {
+        leds.set_play(PlayLedState::Both);
+    }
+}
+```
+
+`Scan::master()` returns an optional absolute ADC reading. `level.raw()` spans
+0–1023. Encoder deltas count complete detents, positive clockwise. A button or key and
+its LED are independent, so a lamp can stay lit after release. The transport LED
+has four states (`Off`, `Green`, `Red`, `Both`). `Red` addresses the same warm
+STOP channel as `PlayColor::Amber` on the fixed PLAY handle.
+
+The keyboard runs from F3 to G5, left to right. Use `PianoKey::new` for a
+physical index in `0..=26` or `PianoKey::from_midi_note` for a note in
+`53..=79`. The application applies any octave shift or transposition.
+`PianoKey::WHITE` and `PianoKey::BLACK` provide 16 and 11 keys in physical
+order. For example, light the fourth white key in a 16-step pattern with
+`leds.set(PianoKey::WHITE[3], true)`.
+
+Use `scan.pressed_keys()`, `scan.released_keys()`, or `scan.held_keys()` to
+visit just those keys in physical order. `scan.chord_pressed(Button::Glo,
+Button::Fx)` fires once when the second button goes down, in either order.
+The two switches can also be pressed together.
+
+`scan.knob_deltas()` returns the four signed detent counts in
+`Encoder::KNOBS` order. `scan.any_encoder_turned()` also includes SELECT,
+PRESETS, and ALGORITHM.
+
+With RTICX, start the clock with `Clock::start(board.timers.with_panel_scan_rate())`.
+Call the returned timer's `on_interrupt()` and the panel's `scan(&leds)` on every
+TIMER5 interrupt. Async deadlines retain their 10 ms unit.
+
+### Piano velocity and aftertouch
+
+Use `board.panel.into_touch_controls()` and call `scan(&leds)` at the same
+10 kHz column rate. Its two snapshots describe the same sweep. Each press
+has a velocity in 1–127, held constant until release. The lower 20 keys
+(F3–C5) also measure pressure in 0–127. The upper seven (C♯5–G5) estimate
+velocity through the shared LED line. Their `pressure()` returns `None`.
+
+For the upper seven keys the probe briefly drives the switch row (PA6)
+to measure velocity on PA10. The other three sweeps in each cycle read
+the switches with PA6 left as an input. Two consecutive closed readings
+confirm a press and six open readings release it. The scanner takes the
+peak of two probe readings for the strike. If both conversions time out,
+or the key was already down at startup, it uses velocity 64 for that press.
+
+```rust
+use fm1::panel::{Event, Leds, Switch, TouchControls};
+
+fn scan_keyboard(
+    controls: &mut TouchControls,
+    leds: &Leds,
+    mut note_on: impl FnMut(u8, u8),
+    mut note_off: impl FnMut(u8),
+    mut aftertouch: impl FnMut(u8, u8),
+) {
+    let Some((scan, touch)) = controls.scan(leds) else { return };
+    for event in scan.events() {
+        match event {
+            Event::Pressed(Switch::Piano(key)) => {
+                if let Some(velocity) = touch.velocity(key) {
+                    note_on(key.midi_note(), velocity);
+                }
+            }
+            Event::Released(Switch::Piano(key)) => note_off(key.midi_note()),
+            _ => {}
+        }
+    }
+    for (key, pressure) in touch.pressure_changes() {
+        aftertouch(key.midi_note(), pressure);
+    }
+}
+```
+
+The scanner shares the ADC with MASTER. Each key has a measurement slot every
+4.4 ms. Sampling can take several slots to distinguish the landing from contact
+bounce. Measuring a held analog key briefly blanks its column. One sweep in four is
+reserved for lighting, so indicators can look dimmer in this mode.
+
+## Build and flash
+
+The [`fm1` workflow][ci] runs host tests and builds every firmware example
+when the crate or its build inputs change. Download the `fm1-firmware` artifact
+from a successful run for the flashable `.fwsc` packages. CI verifies the
+upstream compiler and LLVM archives against their pinned SHA-256 digests.
+
+Firmware builds use Cargo 1.100.1 and the following toolchain on x86-64 Linux.
+Host tests use stable Rust.
+
+| Tool | Tested revision |
+| --- | --- |
+| [Patched Rust compiler][rust-fork] with Rust library sources | `pi32v2-1.100.1-1` |
+| [pi32v2 LLVM tools][llvm-tools], including compiler-rt | `pi32v2-23.1.8-1` |
+
+Extract the two releases and set these paths for your installation.
+
+```sh
+export RUSTC=/path/to/pi32v2-rust/bin/rustc
+export PI32V2_BIN=/path/to/pi32v2-llvm/bin
+```
+
+From the `fm1-rust` workspace root, `./fm1/scripts/build-example.sh blink`
+writes `target/firmware/blink.fwsc` alongside its ELF and raw application
+binary. Use `display` for the native RGB test card, `graphics` for the
+embedded-graphics card or `tone` for the audio test. The script enables
+each example's required features.
+
+1. On an FM-1 with M-Bootloader installed, hold **REC** while powering on to
+   enter USB download mode. Connect the device with a USB data cable.
+2. In [M-Flasher][flasher], back up the unit. Choose **Firmware**, select
+   `target/firmware/blink.fwsc` and restart the unit after flashing. The
+   package updates the application area and preserves the bootloader.
+3. The PLAY LED should blink once per second. Hold **PLAY** for two seconds
+   to return to download mode. In the display, graphics and tone examples,
+   press **PLAY** to return. The graphics card normally reads **ST7789**.
+   Hold **PLAY** at startup to select **FRAMEBUFFER**, then release it.
+
+### Firmware Hub updates
+
+Enable `firmware-update` and link `fm1-storage.x` for a USB-MIDI instrument
+that accepts installs from the [Firmware Hub](https://thefirmwarehub.com/submit/).
+Set `FM1_PRODUCT_ID` when compiling. Poll the USB device and pass every batch
+to `FirmwareUpdate::service`, including empty batches. The service recognizes
+the Hub identity and upgrade queries on cable zero. Ordinary MIDI events in
+the batch remain available to the instrument.
+
+On an upgrade request, stop audio, finish pending storage operations, and
+lend the USB device and exclusive storage port to `FirmwareUpdate::install`.
+Keep an active CPU1 worker polling `storage::cpu1_checkpoint` between jobs.
+The session polls USB synchronously. Its idle callback can feed a watchdog.
+It checks the NOR part, stages the next package's loader at
+`0xe0000..0xe5000`, verifies the flash readback and waits for host confirmation
+before committing the reboot record. On failure the call returns an error
+to the application. On success the peer is held and USB detaches for reset.
+
+With a clone of `hugelton/felucca-bsp` containing the pinned loader revision:
+
+```sh
+FM1_FELUCCA_BSP=/path/to/felucca-bsp \
+  ./fm1/scripts/build-example.sh firmware-update
+```
+
+This bench example uses the copied USB-MIDI path on the measured `0x6f01`
+silicon. The LCD shows its test ID (`FM-1_00000002` by default), USB
+connection status, and when the host asks it to stage a loader. Press PLAY
+to return to download mode while the application is idle. Set the release's
+assigned ID when building an application for publication.
+Test the actual release file on hardware from V15 and from another custom
+firmware. Check the running ID, interrupt and resume the same install, then
+install another firmware from the running application. Include the flash
+and silicon revisions tested in the app's release notes. The application
+repository owns the Hub card and the release asset.
+
+### CPU1 boot probe
+
+The `cpu1-probe` feature exposes `fm1::cpu1`. Call the unsafe `probe()` for a
+one-shot test or `start()` for a persistent worker once on CPU0 before board
+startup. The fixed SRAM entry `fm1_cpu1_probe_word` either returns
+`response(challenge)` or calls `ready(challenge)` and stays in its loop.
+Only `BootStatus::Passed` indicates success. For a persistent worker, check
+`healthy()` alongside an application progress counter. A failing worker
+can report a terminal error with `fault_and_park()`. On CPU0 use `stop()`
+for terminal shutdown and leave the worker's storage reserved until reset.
+See the module's safety contracts and the [watchdog example](examples/watchdog.rs).
+
+Build the dedicated image with `./fm1/scripts/build-example.sh cpu1-probe`.
+Install `target/firmware/cpu1-probe.fwsc` as application firmware using the
+M-Bootloader procedure above. Power-cycle the unit and read the PLAY LED.
+
+| PLAY indicator | Observation |
+| --- | --- |
+| Steady green | CPU0 received the expected reply and checked CPU1's core number and three stack-register samples. |
+| One amber pulse | CPU0 reached the startup deadline or poll limit without a reply. |
+| Two amber pulses | A core or stack register failed validation. |
+| Three amber pulses | The computed reply was wrong or changed during shutdown. |
+| Four amber pulses | CPU1 reported an exception or CPU0 observed a new debug cause. |
+
+Amber pulses repeat every two seconds. Press PLAY to return to download mode.
+If the CPU0 reporter never starts, hold REC while powering on to reach the
+bootloader. A CPU0 exception during the probe or a failed hold-register readback
+stops startup. A dark LED alone cannot identify which instruction ran.
+
+The reset prefix holds CPU1 before the CRT initializes RAM. CPU0 installs
+the peer's SRAM entry at `0x01c7fff8`, also the SOFT6 vector, and temporarily
+opens the PC limits for the ROM handoff. CPU1 leaves the ROM context with
+`rti`, checks `cnum`, `usp`, `sp` and `ssp`, then calls a fixed Rust function
+with one timer-derived integer. It publishes its reply and parks in SRAM.
+CPU0 bounds the wait to 480,000 TIMER4 ticks (20 ms at 24 MHz), asserts hold,
+and restores the vectors, divider, PC limits and top-RAM protection before
+initializing the board. Both 1 KiB peer stacks and the two 32-byte mailbox
+lines belong to the probe for the lifetime of the image.
+
+Persistent workers can place the user stack at ROM entry using the BSP's
+[CPU1 stack monitor](runtime/CPU1-STACK.md). A single push below the stack
+floor changed memory and raised an exception on both cores of a physical FM-1.
+The BSP uses the monitor for fault reporting. See the
+[hardware results](../docs/cpu1-stack-qualification.md#fm-1-hardware-result).
+
+The CPU1 diagnostics explicitly link the probe startup archive. In the
+one-shot image, all Rust on CPU1 is the
+integer function in `examples/cpu1-probe.rs`. It has no access path to
+application callbacks, BSP peripherals or the CPU0 critical-section backend.
+Even a capture-free user function could reach a static protected by that
+backend on both cores. Masking CPU0 interrupts only excludes CPU0 handlers.
+The pi32v2 compiler runtime already takes the hardware `lockset` lock inside
+atomic read-modify-write helpers. A future critical-section backend using
+that lock must account for an atomic operation inside a critical section.
+During the exchange both cores access the mailbox in assembly. CPU0 inspects
+the frozen register samples after hold. This relies on aligned SRAM word
+transfers, the chip's synchronization instruction and the hardware hold.
+A passing boot tests those operations on that unit for this exchange.
+
+The [FM-1 hardware traces][cpu1-traces] record nine successful starts across
+whole-chip resets and a timeout on a late re-release. The [documented boot
+sequence][cpu1-sequence] gives the register and ROM details. The probe runs
+once per boot using the bootloader's power configuration. [Other FM-1 firmware
+has reported unit-dependent SRAM misreads under dual-core load][cpu1-units].
+The [persistent audio-block probe](../fm1-rticx/README.md#persistent-cpu1-audio-probe)
+uses the same early hold and checked boot to keep a fixed worker in SRAM.
+RTICX tasks and resource ceilings on the FM-1 continue to execute on CPU0.
+
+[cpu1-traces]: https://github.com/jvitkauskas/pi32v2-isa/blob/058b89bb835d12b194a9f13f51ec153c1d6cc24b/hw/fm1-2026-10-24-app4/README.md
+[cpu1-sequence]: https://github.com/jvitkauskas/pi32v2-isa/blob/058b89bb835d12b194a9f13f51ec153c1d6cc24b/docs/CPU1.md
+[cpu1-units]: https://sbegueria.github.io/fm1-dev-wiki/Second-Core.html
+
+### Stack watermarks and additional XIP RAM
+
+The following linker fragments are independent. Include either one after
+`fm1.ld` or `fm1-assets.ld` in the final application linker script.
+
+- `INCLUDE fm1-stack-watermark.x` paints the stacks at startup. Include it
+  after any custom stack layout, including `fm1-cpu1-stack.x`. Reserve the
+  entire range exclusively and set `__fm1_cpu0_stack_floor` for a custom
+  CPU0 supervisor stack. The defaults are 8 KiB per CPU0 stack and 1 KiB per
+  CPU1 probe stack. Call `fm1::stack::watermarks()` on each core outside
+  deadline-sensitive work. Untouched slots or values matching the paint can
+  overstate free space. Keep the hardware stack monitor enabled.
+- `INCLUDE fm1-xip-ram.x` exposes the regions below to flash-resident
+  applications that **reset on exit**. These areas can belong to the loader,
+  update stage, or download plug-ins at other times. Never return to those
+  programs or share their workspace while it is live. Check the
+  [m-bootloader memory map][loader-spec] for the target loader.
+
+| Input section | Start | Size |
+| --- | --- | --- |
+| `.fm1_stage` | `0x01c0c000` | 80 KiB |
+| `.fm1_plugins` | `0x01c20000` | 64 KiB |
+| `.fm1_app` | `0x01c30000` | 64 KiB |
+
+These sections are `NOLOAD`. Use `#[unsafe(link_section = ".fm1_app")]` on
+dedicated `MaybeUninit` storage, initialize it before reading, and keep
+initialization flags in ordinary RAM. Startup neither copies nor clears
+this storage. The default RAM region and firmware payload stay unchanged.
+
+[loader-spec]: https://github.com/jvitkauskas/m-bootloader/blob/eb4f2c1f83f30f99508d065cb98089e086b2440e/docs/SPEC.md
+
+## Use from another crate
+
+Add `fm1 = "0.2.6"` under `[dependencies]` in your application's
+`Cargo.toml`, or create a new binary crate with the [published BSP][crate].
+
+```sh
+cargo new --bin my-app
+cd my-app
+cargo add fm1@0.2.6
+```
+
+Keep the target specification in the application root so Cargo can load it
+before building dependencies. The [blink example][blink-example] shows how
+to use `fm1::entry!` and supply a panic handler in `src/main.rs`.
+
+```sh
+release=https://raw.githubusercontent.com/fm1-rust/fm1-rust/refs/tags/fm1/v0.2.6/fm1
+curl -fsSLo pi32v2-none.json "$release/targets/pi32v2-none.json"
+# For a new project, replace Cargo's generated main.rs with the blink example.
+curl -fsSLo src/main.rs "$release/examples/blink.rs"
+```
+
+You can type-check the example on the host with `cargo check`. To build
+firmware, install the host packager and set `RUSTC` and `PI32V2_BIN` as shown in
+[Build and flash](#build-and-flash). The `fm1` build script supplies the
+startup code and linker script.
+
+```sh
+(
+  unset RUSTC RUSTFLAGS CARGO_ENCODED_RUSTFLAGS CARGO_BUILD_TARGET
+  cargo install --locked --git https://github.com/fm1-rust/fm1-rust \
+    --tag fm1/v0.2.6 --no-default-features fm1-cli
+)
+export RUSTC_BOOTSTRAP=1
+export CARGO_TARGET_PI32V2_NONE_LINKER="$PI32V2_BIN/ld.lld"
+export RUSTFLAGS="-C link-arg=-Tfm1.ld"
+cargo build --release --target ./pi32v2-none.json \
+  -Zjson-target-spec -Zbuild-std=core,compiler_builtins \
+  -Zbuild-std-features=compiler-builtins-mem
+fm1 package --app-only target/pi32v2-none/release/my-app
+```
+
+For a different binary name, replace `my-app` in the packaging command.
+Select `target/pi32v2-none/release/my-app.fwsc` in [M-Flasher][flasher].
+
+The patched compiler stores `lib.rmeta` and `lib.rmeta-link` as raw data in
+Rust archives. LLD warns about these entries even with LTO because it still
+receives `compiler_builtins` intact. To use the same workaround as the
+examples and CI, set `CARGO_TARGET_PI32V2_NONE_LINKER` to the absolute path
+of `fm1/scripts/pi32v2-ld.sh` in this checkout before building. It removes
+just those entries from temporary copies before running LLD. Cargo keeps
+the original archives, and CI treats other linker messages as errors.
+
+### GitHub Actions CI
+
+Add this workflow to your repository as `.github/workflows/fm1.yml`. It
+builds your project's default Cargo targets in release mode and links firmware
+binaries for the FM-1. The workflow supplies the target specification and
+patched toolchain. Run host unit tests in a separate job with `cargo test`.
+
+```yaml
+name: FM-1
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+
+jobs:
+  firmware:
+    uses: fm1-rust/fm1-rust/.github/workflows/pi32v2-build.yml@main
+```
+
+For reproducible CI, replace `main` with the full commit SHA of the workflow
+you tested. The workflow caches the two verified release archives.
+
+Firmware CI runs LLVM's machine verifier with `-Cllvm-args=-verify-machineinstrs`.
+It checks register liveness during code generation. For example, it detected
+[incorrect liveness information after register-pair spills in WaveGraph's USB
+and audio handlers](https://github.com/jvitkauskas/pi32v2-rust/issues/4).
+
+For a workspace member such as `wavegraph-fm1`, add the following `with`
+block to the `firmware` job. This example uses a committed `Cargo.lock` and
+uploads the linked ELF for a binary named `wavegraph-fm1`.
+
+```yaml
+    with:
+      args: |
+        --locked
+        --package=wavegraph-fm1
+      artifact-name: wavegraph-fm1-elf
+      artifact-path: target/pi32v2-none/release/wavegraph-fm1
+```
+
+`args` takes one Cargo argument per line. For example, add `--example=blink`
+to select a firmware example or `--features=audio` to enable a project
+feature. Library crates can omit both artifact inputs.
+
+For a custom build or a flashable `.fwsc`, set `script` to a checked-in
+executable, for example `ci/firmware.sh`. It runs from your checkout root
+with `args` as positional arguments. The workflow sets `RUSTC`,
+`RUSTC_BOOTSTRAP`, `PI32V2_BIN`, `PI32V2_TARGET` and the
+target linker and linker flags. Use `"$PI32V2_TARGET"` in the Cargo command
+above. If a script replaces `RUSTFLAGS` to use another linker script, include
+`$PI32V2_RUSTFLAGS` to keep the warning policy and verifier without inheriting
+`-Tfm1.ld`. Downstream workflows have `fm1` on the host PATH. Run
+`fm1 package --app-only <ELF>` for `fm1.ld` or `fm1 package <ELF>` for
+`fm1-assets.ld`. Set
+`artifact-path` to the resulting file or a single glob relative to your
+checkout.
+
+## License
+
+Original BSP code is licensed under the [MIT License][mit].
+
+### Upstream sources
+
+Julius Vitkauskas’s [Rust blink example][blink-origin] and its [C predecessor][c-blink]
+supply the startup assembly, linker layout, pi32v2 target, timer interrupt,
+PLAY wiring, return-to-bootloader sequence and ST7789 bring-up. His [MIT-0
+license][mit-0] permits us to distribute these adaptations under MIT.
+
+`fm1` incorporates Rust code adapted from Felucca’s C headers under the
+[Mozilla Public License 2.0][mpl]. The default build uses the [panel input
+scanner][panel-driver], [ADC setup][adc-driver] and [USB controller][usb-controller],
+along with Felucca’s [USB endpoint driver][usb-driver]. The `audio` feature
+enables the port of the [ALNK0 audio driver][audio-driver] by Leo Kuroshita
+(Hügelton Instruments) and Kerem Kilic (Ellic Studio).
+The `firmware-update` feature includes Felucca's MPL-2.0
+[update protocol](runtime/felucca/README.md).
+
+The panel matrix and headphone switch wiring follow the [Felucca board map][felucca].
+The physical control names follow [Charles Vestal’s panel map][panel-labels].
+The green PLAY indicator uses the position measured by [Araminta][play-green].
+Piano expression uses Felucca’s row-drive and probe wiring and the strike curves
+from Charles Vestal’s [MPL-2.0 `fm1-base` touch library][touch-driver].
+
+### Bluetooth sources
+
+The `bluetooth` feature includes the [WL82 driver](src/bluetooth/hardware/)
+translated from [`felucca-bsp`][ble-notice]. The [interrupt entry
+points](runtime/ble_entry.S) adapt [Henri David's WL82 code][ble-irq].
+See the [protocol stack's source history][ble-stack] for the relationship
+between Optimist, `fm1-base`, and `felucca-bsp`.
+
+- [MPL-2.0][mpl] covers the radio headers, copyright (C) 2026 Henri David,
+  and platform code by Leo Kuroshita (Hügelton Instruments) and Charles
+  Vestal, copyright (C) 2026.
+- [Apache-2.0][apache] covers the [startup table][ble-table] and
+  [calibration code][ble-cal]. Optimist recorded and packed the radio writes
+  from M-VAVE's FM-1 V15 firmware, copyright (c) 2026 Zhuhai Shengke / M-VAVE.
+  The radio initialization and calibration originate in the JieLi AC79
+  AIoT SDK, copyright (c) 2024-2026 Zhuhai Jieli Technology Co., Ltd.
+  Charles Vestal rewrote the calibration in C, copyright (C) 2026.
+  The Rust port translates the packed table and uses an unsigned right
+  shift for a constant division by four in the calibration data.
+
+### Contribution
+
+Changes to files with their own license notices follow those notices. Unless
+you explicitly state otherwise, you license other contributions you
+intentionally submit to this crate under the [MIT License][mit].
+
+[crate-badge]: https://img.shields.io/crates/v/fm1?logo=rust
+[crate]: https://crates.io/crates/fm1
+[docs-badge]: https://docs.rs/fm1/badge.svg
+[docs]: https://docs.rs/fm1/
+[ci-badge]: https://github.com/fm1-rust/fm1-rust/actions/workflows/fm1.yml/badge.svg?branch=main&event=push
+[ci]: https://github.com/fm1-rust/fm1-rust/actions/workflows/fm1.yml
+[chat-image]: https://img.shields.io/badge/discord-join_chat-blue.svg
+[chat-link]: https://discord.gg/2yUMXqcHpk
+[fm1-rticx]: https://docs.rs/fm1-rticx/
+[ble-stack]: ../fm1-bluetooth/README.md
+[ble-monitor]: ../tools/ble-hercules/README.md
+[usb-log-reader]: https://github.com/fm1-rust/fm1-rust/tree/main/fm1-cli
+[waveform-example]: https://github.com/fm1-rust/fm1-rust/blob/862c16498a68b92a2d174140edf0e73e021aaf22/fm1-rticx/examples/rticx-waveform.rs
+[mit]: https://github.com/fm1-rust/fm1-rust/blob/main/fm1/LICENSE
+[mit-0]: https://spdx.org/licenses/MIT-0.html
+[mpl]: https://www.mozilla.org/MPL/2.0/
+[apache]: https://www.apache.org/licenses/LICENSE-2.0
+[ble-notice]: https://github.com/hugelton/felucca-bsp/blob/135fe4ba3ae1c7988a0c95e41eda4cf22d556844/NOTICE#L72-L84
+[ble-irq]: https://github.com/hugelton/felucca-bsp/blob/135fe4ba3ae1c7988a0c95e41eda4cf22d556844/chip/fm1_ble.h
+[ble-table]: https://github.com/hugelton/felucca-bsp/blob/135fe4ba3ae1c7988a0c95e41eda4cf22d556844/chip/ble_rf_tables_v15.h
+[ble-cal]: https://github.com/hugelton/felucca-bsp/blob/135fe4ba3ae1c7988a0c95e41eda4cf22d556844/chip/fm1_rf_cal.h
+[blink-origin]: https://github.com/jvitkauskas/pi32v2-isa/tree/701a76faf103d1889d9bdf67987b872899c27257/examples/fm1-blink-rust
+[c-blink]: https://github.com/jvitkauskas/pi32v2-isa/tree/701a76faf103d1889d9bdf67987b872899c27257/examples/fm1-blink
+[blink-example]: https://github.com/fm1-rust/fm1-rust/blob/fm1/v0.2.6/fm1/examples/blink.rs
+[rust-fork]: https://github.com/jvitkauskas/pi32v2-rust/releases/tag/pi32v2-1.100.1-1
+[llvm-tools]: https://github.com/jvitkauskas/pi32v2-llvm/releases/tag/pi32v2-23.1.8-1
+[flasher]: https://github.com/jvitkauskas/m-flasher/blob/main/docs/usage.md
+[felucca]: https://github.com/hugelton/felucca-bsp/tree/2a5af3dfc8bccb92e37d48a3e7e0bf9a5827e51f/boards/fm1
+[play-green]: https://github.com/Wulgaren/Araminta/blob/62911ec19b1010b16d2ab508e91eed08775386e6/firmware/src/ui_input.c#L29-L30
+[adc-driver]: https://github.com/hugelton/felucca-bsp/blob/f869dfa8dc3c081f040407e370d303349e4444d5/boards/fm1/fm1_adc.h
+[audio-driver]: https://github.com/hugelton/felucca-bsp/blob/f869dfa8dc3c081f040407e370d303349e4444d5/boards/fm1/fm1_audio.h
+[usb-controller]: https://github.com/hugelton/felucca-bsp/blob/f869dfa8dc3c081f040407e370d303349e4444d5/chip/fm1_usb.h
+[usb-driver]: https://github.com/hugelton/felucca-bsp/blob/f869dfa8dc3c081f040407e370d303349e4444d5/chip/usb.c
+[panel-driver]: https://github.com/hugelton/felucca-bsp/blob/f869dfa8dc3c081f040407e370d303349e4444d5/boards/fm1/fm1_input.h
+[panel-labels]: https://github.com/charlesvestal/fm1-base/blob/7932dff6f1474cc8c3420e0df75eb75879e47319/device/panel.c
+[touch-driver]: https://github.com/charlesvestal/fm1-base/blob/7932dff6f1474cc8c3420e0df75eb75879e47319/lib/touch.c
