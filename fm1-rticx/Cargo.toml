@@ -33,6 +33,8 @@ cpu1-probe = ["fm1/cpu1-probe"]
 embedded-graphics = ["fm1/embedded-graphics"]
 # Variante leggera del synth granulare (6 grain, 4 voci) se la versione piena risulta in ritardo.
 granular-lite = []
+# Variante per The Firmware Hub: USB-MIDI con aggiornamento firmware (fm1-storage.x, FM1_PRODUCT_ID).
+hub = ["audio", "fm1/firmware-update", "fm1/usb-midi-copy"]
 midly = ["fm1/midly"]
 rtt = ["dep:rtt-target"]
 usb-log = ["fm1/usb-log"]

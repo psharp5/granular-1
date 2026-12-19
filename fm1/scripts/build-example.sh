@@ -34,6 +34,12 @@ case "$example" in
         package=fm1-rticx
         example=rticx-granular
         set -- --features audio,granular-lite ;;
+    rticx-granular-hub)
+        package=fm1-rticx
+        example=rticx-granular
+        export FM1_PRODUCT_ID="${FM1_PRODUCT_ID:?set FM1_PRODUCT_ID to the Hub-assigned FM-1_ number}"
+        : "${FM1_FELUCCA_BSP:?set FM1_FELUCCA_BSP to the local felucca-bsp checkout}"
+        set -- --features audio,hub ;;
     rticx-tone|rticx-waveform|rticx-granular) package=fm1-rticx; set -- --features audio ;;
     rticx-dma-stress)
         export FM1_DMA_PROFILE=stress
@@ -46,7 +52,7 @@ case "$example" in
         package=fm1-rticx
         set -- --features audio,async-usb,usb-log,usb-dma-probe ;;
     rticx-timing) package=fm1-rticx; set -- --features audio,async-usb,usb-log ;;
-    *) echo "usage: $0 [blink|cpu1-probe|stack-test|display|graphics|firmware-update|flash-store[-cpu1]|tone|mix-bench|usb-audio|usb-window|usb-log|rticx-battery|rticx-blink|rticx-controls|rticx-cpu1-audio[-portable]|rticx-piano|rticx-granular[-lite]|rticx-tone|rticx-trs-midi|rticx-waveform|rticx-timing|rticx-dma-{midi,bulk,iso,stress}]" >&2; exit 2 ;;
+    *) echo "usage: $0 [blink|cpu1-probe|stack-test|display|graphics|firmware-update|flash-store[-cpu1]|tone|mix-bench|usb-audio|usb-window|usb-log|rticx-battery|rticx-blink|rticx-controls|rticx-cpu1-audio[-portable]|rticx-piano|rticx-granular[-lite|-hub]|rticx-tone|rticx-trs-midi|rticx-waveform|rticx-timing|rticx-dma-{midi,bulk,iso,stress}]" >&2; exit 2 ;;
 esac
 : "${RUSTC:?set RUSTC to the patched pi32v2 rustc}"
 : "${PI32V2_BIN:?set PI32V2_BIN to the pi32v2 LLVM bin directory}"
@@ -63,6 +69,7 @@ export PI32V2_BIN RUSTC_BOOTSTRAP=1
 export CARGO_TARGET_PI32V2_NONE_LINKER="$root/scripts/pi32v2-ld.sh"
 # Keep CI's target checks separate from the host packager's flags.
 export RUSTFLAGS="${PI32V2_RUSTFLAGS:-${CARGO_BUILD_RUSTFLAGS:-} -Dlinker-messages} -C link-arg=-Tfm1.ld"
+if [ "$image" = rticx-granular-hub ]; then RUSTFLAGS="$RUSTFLAGS -C link-arg=-Tfm1-storage.x -C link-arg=--emit-relocs"; fi
 case "$example" in
     stack-test) RUSTFLAGS="$RUSTFLAGS -C link-arg=-Tstack-test.x -C llvm-args=-pi32v2-large-program=true" ;;
     firmware-update|flash-store*) RUSTFLAGS="$RUSTFLAGS -C link-arg=-Tfm1-storage.x -C link-arg=--emit-relocs" ;;
@@ -78,11 +85,11 @@ case "$example" in flash-store*) "$root/scripts/host-tool.sh" checks storage "$e
 if [ "$example" = flash-store-cpu1 ]; then "$root/scripts/host-tool.sh" checks checkpoint "$elf"; fi
 cp "$elf" "$out/$image.elf"
 set -- --app-only
-if [ "$example" = firmware-update ]; then
+if [ "$example" = firmware-update ] || [ "$image" = rticx-granular-hub ]; then
     set -- "$@" --firmware-hub "$FM1_FELUCCA_BSP"
 fi
 "$root/scripts/host-tool.sh" fm1 package "$@" "$out/$image.elf"
-if [ "$example" = firmware-update ]; then
+if [ "$example" = firmware-update ] || [ "$image" = rticx-granular-hub ]; then
     checked=$(mktemp)
     "$root/scripts/host-tool.sh" fm1 unpack "$out/$image.fwsc" "$checked"
     cmp "$out/$image.bin" "$checked"

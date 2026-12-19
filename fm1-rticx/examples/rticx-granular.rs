@@ -49,6 +49,54 @@ mod app {
     use granular_core::fx::pf;
     use granular_core::speech::{SpeechView, TEXT_LEN};
     use static_cell::StaticCell;
+    use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
+    #[cfg(feature = "hub")]
+    use fm1_rticx::time::{DeadlineClock, DeadlineDuration};
+    #[cfg(feature = "hub")]
+    use fm1_rticx::bsp::{
+        storage::StoragePort,
+        usb_midi::{Identity, MidiDevice, PacketBuffer, update::FirmwareUpdate},
+    };
+
+    #[cfg(feature = "hub")]
+    type HubUsb = MidiDevice;
+    #[cfg(not(feature = "hub"))]
+    type HubUsb = fm1_rticx::bsp::panel::Controls; // segnaposto mai costruito
+    #[cfg(feature = "hub")]
+    type HubFlash = StoragePort;
+    #[cfg(not(feature = "hub"))]
+    type HubFlash = fm1_rticx::bsp::panel::Controls; // segnaposto mai costruito
+
+    /// Avvia USB-MIDI con aggiornamento firmware (solo build hub). Fuori da `init` per non gonfiarne lo stack.
+    #[cfg(feature = "hub")]
+    #[inline(never)]
+    fn hub_start(board: &Board) -> (Option<Cpu0<HubUsb>>, Option<Cpu0<HubFlash>>) {
+        // USB-MIDI solo sul silicio misurato (0x6f01).
+        let usb = if fm1_rticx::bsp::identity::chip_id() == Some(0x6f01) {
+            board.take_usb().map(|port| {
+                // SAFETY: stesso profilo DMA misurato dell'esempio firmware-update del BSP; il
+                // motore di copia e USB0 restano dedicati a questa porta fino al reset.
+                unsafe {
+                    port.into_midi_with_dma_copy(Identity {
+                        vendor_id: 0x1209,
+                        product_id: 1,
+                        manufacturer: "P#",
+                        product: "FM-1 GRANULAR-1",
+                    })
+                }
+            })
+        } else {
+            None
+        };
+        (usb.map(Cpu0::from), board.take_storage().map(Cpu0::from))
+    }
+    #[cfg(not(feature = "hub"))]
+    fn hub_start(_: &Board) -> (Option<Cpu0<HubUsb>>, Option<Cpu0<HubFlash>>) {
+        (None, None)
+    }
+
+    /// 0 = normale, 1 = aggiornamento USB in corso (audio fermo), 2 = aggiornamento fallito.
+    static UPDATE: AtomicU8 = AtomicU8::new(0);
 
     #[derive(Clone, Copy, Debug)]
     pub struct State {
@@ -184,9 +232,14 @@ mod app {
         static BANK: StaticCell<Bank> = StaticCell::new();
         static SCOPE: StaticCell<Scope> = StaticCell::new();
         static STRIP_BUF: StaticCell<[u8; W * STRIP * 2]> = StaticCell::new();
-        let board = Board::take().expect("CPU0 board");
+        #[allow(unused_mut)]
+        let mut board = Board::take().expect("CPU0 board");
+        let (hub_usb, hub_flash) = hub_start(&board);
         let controls = board.panel.into_touch_controls();
         let audio_output = AudioOutput::start(board.audio).expect("audio clock");
+        // Allarme a risoluzione fine per il polling USB ogni millisecondo (il tick di Clock e' 100 Hz).
+        #[cfg(feature = "hub")]
+        DeadlineClock::start::<3>(board.timers.take_alarm().expect("one TIMER2 alarm"));
         let timer = Clock::start(board.timers.with_panel_scan_rate());
         // Costruito sul posto nella SRAM statica: sorgente ed effetti non passano dallo stack.
         let engine = Engine::init_in_place(ENGINE.uninit(), 0x00C0_FFEE);
@@ -216,8 +269,9 @@ mod app {
                     octave_hold: TapHold::new(2 * Timers::TICK_HZ + 1),
                     both: false,
                 },
+                hub: Hub { device: hub_usb, flash: hub_flash },
                 audio: Audio {
-                    output: audio_output,
+                    output: Some(audio_output),
                     engine,
                     glue: Glue::default(),
                 },
@@ -233,6 +287,7 @@ mod app {
     #[post_init]
     fn start() {
         Draw::spawn(()).expect("one screen task");
+        Hub::spawn(()).expect("one USB task");
     }
 
     // Priorita' 4: la scansione del pannello resta regolare anche con il motore sotto carico.
@@ -301,12 +356,20 @@ mod app {
 
     #[task(binds = ALNK0, priority = 3, shared = [state, audio_stats, tel])]
     struct Audio {
-        output: AudioOutput,
+        output: Option<AudioOutput>,
         engine: &'static mut Engine,
         glue: Glue,
     }
     impl RticTask for Audio {
         fn exec(&mut self) {
+            if UPDATE.load(Relaxed) != 0 {
+                // Aggiornamento USB: libera ALNK0 (il drop ferma il DMA) e smetti di renderizzare.
+                self.output = None;
+                return;
+            }
+            if self.output.is_none() {
+                return;
+            }
             let started = cycles();
             let (held, velocity, live, pressure, master) = self
                 .shared()
@@ -315,6 +378,8 @@ mod app {
             self.glue.apply(self.engine, held, &velocity, &live, pressure);
             let result = self
                 .output
+                .as_mut()
+                .expect("audio output")
                 .render(master.unwrap_or(MasterLevel::MIN), |block| {
                     self.engine.render(block);
                 });
@@ -337,6 +402,56 @@ mod app {
                 t.speech = sv;
                 t.drum = dv;
             });
+        }
+    }
+
+    #[async_task(priority = 2)]
+    struct Hub {
+        device: Option<Cpu0<HubUsb>>,
+        flash: Option<Cpu0<HubFlash>>,
+    }
+
+    impl RticAsyncTask for Hub {
+        type SpawnInput = ();
+
+        async fn exec(&mut self, (): ()) {
+            #[cfg(not(feature = "hub"))]
+            {
+                return;
+            }
+            #[cfg(feature = "hub")]
+            self.run().await;
+        }
+    }
+
+    impl Hub {
+        #[cfg(feature = "hub")]
+        async fn run(&mut self) {
+            let (Some(mut usb), Some(mut flash)) = (self.device.take(), self.flash.take()) else {
+                return;
+            };
+            let mut service = FirmwareUpdate::new();
+            let mut rx = PacketBuffer::default();
+            loop {
+                usb.poll();
+                let received = usb.receive(&mut rx);
+                if service.service(&mut usb, received) {
+                    // Ferma l'audio e lascia al disegno il tempo di mostrare il messaggio.
+                    UPDATE.store(1, Relaxed);
+                    Clock::delay(400.millis()).await;
+                    // SAFETY: l'host collegato ha chiesto l'installazione; audio fermo (ALNK0 rilasciato),
+                    // CPU0 e' l'unico core, nessun altro uso di flash o DMA XIP, area di staging libera
+                    // come richiede il layout fm1-storage.x.
+                    let _ = unsafe { service.install(&mut usb, &mut flash, || {}) };
+                    // Se si torna qui l'installazione e' fallita: l'audio non riparte, serve un riavvio.
+                    UPDATE.store(2, Relaxed);
+                    loop {
+                        Clock::delay(1000.millis()).await;
+                    }
+                }
+                // USB va servito circa ogni millisecondo; Clock ha tick a 100 Hz, quindi serve l'allarme fine.
+                DeadlineClock::delay(DeadlineDuration::from_millis(1)).await;
+            }
         }
     }
 
@@ -384,6 +499,23 @@ mod app {
             let mut late_seen = 0u32;
             let mut late_frames = 0u8;
             loop {
+                let upd = UPDATE.load(Relaxed);
+                if upd != 0 {
+                    screen.text(0, 0, b"                    ", palette::WHITE);
+                    for r in 1..15 {
+                        screen.text(0, r, b"                    ", palette::WHITE);
+                    }
+                    screen.text(3, 6, if upd == 1 { b"UPDATING FIRMWARE" } else { b"UPDATE FAILED    " }, if upd == 1 { palette::AMBER } else { palette::RED });
+                    if upd == 1 {
+                        screen.text(3, 8, b"DO NOT POWER OFF", palette::WHITE);
+                    } else {
+                        screen.text(3, 8, b"REPOWER THE UNIT", palette::WHITE);
+                    }
+                    let _ = display.fill_rect(0, 16, SIZE, 96, 0);
+                    let _ = screen.paint(&mut display);
+                    Clock::delay(100.millis()).await;
+                    continue;
+                }
                 let state = self.shared().state.lock(|s| *s);
                 let tel = self.shared().tel.lock(|t| *t);
                 let mods = self.shared().modifiers.lock(|m| *m);
