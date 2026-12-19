@@ -1,6 +1,6 @@
 # GRANULAR-1
 
-Polyphonic granular synthesizer for the M-VAVE FM-1, inspired by the Endorphin.es Evil Pet.
+Polyphonic granular synthesizer for the M-VAVE FM-1.
 By P#. Licensed GPL-3.0 (see LICENSE).
 
 ## Features
@@ -15,4 +15,3 @@ See `firmware/LEGGIMI.txt` (Italian) for controls.
 ## Credits and licenses
 - Built on [fm1-rust](https://github.com/fm1-rust/fm1-rust) (MIT, (c) 2026 FM-1 Rust Developers), see LICENSE-fm1-rust-MIT.txt.
 - granular-core, drums, FX, speech and UI code: original, GPL-3.0.
-- Techniques studied from DUBPLATE (GPL-3.0) and fm1-amb (MPL-2.0); no code copied.
