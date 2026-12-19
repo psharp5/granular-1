@@ -14,4 +14,8 @@ See `firmware/LEGGIMI.txt` (Italian) for controls.
 
 ## Credits and licenses
 - Built on [fm1-rust](https://github.com/fm1-rust/fm1-rust) (MIT, (c) 2026 FM-1 Rust Developers), see LICENSE-fm1-rust-MIT.txt.
+<<<<<<< HEAD
 - granular-core, drums, FX, speech and UI code: original, GPL-3.0.
+=======
+- granular-core, drums, FX, speech and UI code: original, GPL-3.0.
+>>>>>>> 311500809f5ab5fdc2c073fdf4d1a46789062e7c
