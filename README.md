@@ -10,7 +10,7 @@ By P#. Licensed GPL-3.0 (see LICENSE).
 - Formant voice synth (Italian / English), can be routed into the grain buffer
 - Vector "Asteroids" style display
 
-See `firmware/LEGGIMI.txt` (Italian) for controls.
+See `LEGGIMI.txt` (Italian) or "README-EN.txt" for controls.
 
 ## Credits and licenses
 - Built on [fm1-rust](https://github.com/fm1-rust/fm1-rust) (MIT, (c) 2026 FM-1 Rust Developers), see LICENSE-fm1-rust-MIT.txt.
