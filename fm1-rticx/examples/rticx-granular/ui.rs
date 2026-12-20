@@ -6,6 +6,7 @@ use granular_core::drums::{DrumCfg, VOICES as DRUM_VOICES};
 use granular_core::fx::{pf, DLY_DIVS, DLY_NAMES, FILTER_NAMES, MOD_NAMES, MOD_TYPES, REV_NAMES, SAT_NAMES};
 use granular_core::lfo::LFO_NAMES;
 use granular_core::speech::{SpeechCfg, TEXT_LEN, VOICE_NAMES, VOICE_COUNT};
+use granular_core::engine::{DIR_NAMES, VOICE_MODES};
 use granular_core::{GranularEngine, Params, SourceKind, GRAIN_MODES};
 
 pub(super) const KEYS: usize = 27;
@@ -13,7 +14,7 @@ pub(super) const KEYS: usize = 27;
 const FIRST_NOTE: i32 = 53;
 /// Nota della voce manuale PLAY (C3).
 const PLAY_NOTE: u8 = 60;
-pub(super) const FACTORY: u8 = 12;
+pub(super) const FACTORY: u8 = 14;
 pub(super) const USER: u8 = 4;
 pub(super) const PRESETS: u8 = FACTORY + USER;
 const KNOB_STEP: i32 = 512; // 64 scatti per tutta la corsa
@@ -70,6 +71,17 @@ pub(super) enum Ch {
     VoiceRoute,
     DrumKit,
     LaunchLatch,
+    DrumSound,
+    DrumRoute,
+    Direction,
+    VoiceMode,
+    Freeze,
+    LfoSync,
+    LfoRetrig,
+    ArmDrum,
+    ArmGen,
+    ArmVoice,
+    VoiceOn,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,7 +101,10 @@ const fn c(ch: Ch) -> Slot {
     Slot::C(ch)
 }
 
-pub(super) const PAGES: u8 = 20;
+pub(super) const PAGES: u8 = 23;
+pub(super) const PAGE_GRAIN2: u8 = 20;
+pub(super) const PAGE_SAMPLE: u8 = 21;
+pub(super) const PAGE_RUN: u8 = 22;
 pub(super) const PAGE_DELAY: u8 = 15;
 pub(super) const PAGE_MOD: u8 = 16;
 pub(super) const PAGE_LAUNCH: u8 = 17;
@@ -98,7 +113,7 @@ pub(super) const PAGE_RHYTHM: u8 = 10;
 pub(super) const PAGE_VOICE: u8 = 13;
 pub(super) const PAGE_TEXT: u8 = 14;
 pub(super) const PAGE_TITLES: [&[u8; 8]; PAGES as usize] = [
-    b"GRAIN   ", b"SEL     ", b"FILTER  ", b"SATURATE", b"REVERB  ", b"ENVELOPE", b"LFO 1   ", b"LFO 2   ", b"LFO 3   ", b"GLOBAL  ", b"RHYTHM A", b"RHYTHM B", b"RHYTHM C", b"VOICE   ", b"TEXT    ", b"DELAY   ", b"MOD FX  ", b"LAUNCH  ", b"DRUM A  ", b"DRUM B  ",
+    b"GRAIN   ", b"SEL     ", b"FILTER  ", b"SATURATE", b"REVERB  ", b"ENVELOPE", b"LFO 1   ", b"LFO 2   ", b"LFO 3   ", b"GLOBAL  ", b"RHYTHM A", b"RHYTHM B", b"RHYTHM C", b"VOICE   ", b"TEXT    ", b"DELAY   ", b"MOD FX  ", b"LAUNCH  ", b"DRUM A  ", b"DRUM B  ", b"GRAIN 2 ", b"SAMPLE  ", b"START   ",
 ];
 pub(super) const PAGE_FILTER: u8 = 2;
 pub(super) const PAGE_LFO: u8 = 6;
@@ -115,20 +130,23 @@ const SLOTS: [[Slot; 8]; PAGES as usize] = [
     [pp(p::SATURATOR), c(Ch::SatType), pp(p::DIFFUSE), N, N, N, N, N],
     [pp(p::REVERB), pp(p::TAIL), pp(p::TONE), c(Ch::RevType), pp(p::SHIMMER), N, N, N],
     [pp(p::ATTACK), pp(p::DECAY), pp(p::SUSTAIN), pp(p::RELEASE), pp(p::ENV_MOD), pp(p::CUTOFF), N, N],
-    [Slot::LfoSpeed(0), c(Ch::LfoShape(0)), N, N, N, N, N, N],
-    [Slot::LfoSpeed(1), c(Ch::LfoShape(1)), N, N, N, N, N, N],
-    [Slot::LfoSpeed(2), c(Ch::LfoShape(2)), N, N, N, N, N, N],
+    [Slot::LfoSpeed(0), c(Ch::LfoShape(0)), c(Ch::LfoSync), pp(p::LFO_FADE), c(Ch::LfoRetrig), N, N, N],
+    [Slot::LfoSpeed(1), c(Ch::LfoShape(1)), c(Ch::LfoSync), pp(p::LFO_FADE), c(Ch::LfoRetrig), N, N, N],
+    [Slot::LfoSpeed(2), c(Ch::LfoShape(2)), c(Ch::LfoSync), pp(p::LFO_FADE), c(Ch::LfoRetrig), N, N, N],
     [c(Ch::Source), c(Ch::Coherent), c(Ch::ArpMode), Slot::ArpRate, c(Ch::Touch), c(Ch::GenNote), Slot::Gen(4), N],
     [Slot::Gen(0), c(Ch::GenMode), c(Ch::GenSteps), c(Ch::GenHits), c(Ch::GenRot), Slot::Gen(1), Slot::Gen(2), Slot::Gen(3)],
     [c(Ch::GenBSteps), c(Ch::GenBHits), c(Ch::GenBRot), c(Ch::GenBNote), c(Ch::GenStyle), c(Ch::GenDiv), c(Ch::GenDir), c(Ch::GenRatchet)],
     [Slot::Gen(5), Slot::Gen(6), Slot::Gen(7), Slot::Gen(4), c(Ch::GenNote), Slot::Gen(8), N, N],
-    [c(Ch::VoiceSel), Slot::Voice(1), Slot::Voice(2), Slot::Voice(0), c(Ch::VoiceLang), c(Ch::VoiceRoute), c(Ch::VoiceTrig), Slot::Voice(3)],
-    [c(Ch::TextCur), c(Ch::TextChar), c(Ch::TextLen), c(Ch::TextPhrase), c(Ch::TextEdit), c(Ch::VoiceMix), N, N],
+    [c(Ch::VoiceOn), c(Ch::TextPhrase), c(Ch::VoiceSel), Slot::Voice(1), Slot::Voice(0), Slot::Voice(2), c(Ch::VoiceLang), c(Ch::VoiceTrig)],
+    [c(Ch::TextCur), c(Ch::TextChar), c(Ch::TextLen), c(Ch::TextPhrase), c(Ch::TextEdit), c(Ch::VoiceMix), c(Ch::VoiceRoute), Slot::Voice(3)],
     [c(Ch::DlyDiv), pp(p::DLY_FB), pp(p::DLY_TONE), pp(p::DLY_MIX), pp(p::DLY_SPREAD), pp(p::DLY_WOW), N, N],
     [c(Ch::ModType), pp(p::MOD_RATE), pp(p::MOD_DEPTH), pp(p::MOD_MIX), N, N, N, N],
     [c(Ch::LaunchLatch), Slot::Gen(0), pp(p::DLY_MIX), pp(p::REVERB), pp(p::DLY_FB), pp(p::SATURATOR), pp(p::CUTOFF), pp(p::RESO)],
     [c(Ch::DrumKit), Slot::Drum(0), Slot::Drum(1), Slot::Drum(2), Slot::Drum(3), Slot::Drum(4), Slot::Drum(5), Slot::Drum(6)],
     [Slot::Drum(8), Slot::Drum(9), Slot::Drum(10), Slot::Drum(11), Slot::Drum(12), Slot::Drum(13), Slot::Drum(7), Slot::Gen(3)],
+    [pp(p::TIMING), pp(p::JITTER), pp(p::SPEED), c(Ch::Direction), pp(p::BLEND), pp(p::SIZE_RND), pp(p::SHAPE_RND), c(Ch::Freeze)],
+    [pp(p::SMP_START), pp(p::SMP_END), pp(p::POS_RATE), pp(p::POS_DEPTH), pp(p::GLIDE), c(Ch::VoiceMode), N, N],
+    [c(Ch::ArmDrum), c(Ch::ArmGen), c(Ch::ArmVoice), c(Ch::DrumSound), c(Ch::DrumKit), Slot::Gen(0), Slot::Drum(0), c(Ch::DrumRoute)],
 ];
 
 pub(super) const PARAM_NAMES: [&[u8; 8]; NP] = [
@@ -136,6 +154,7 @@ pub(super) const PARAM_NAMES: [&[u8; 8]; NP] = [
     b"REVERSE ", b"VOLUME  ", b"ATTACK  ", b"DECAY   ", b"SUSTAIN ", b"RELEASE ", b"CUTOFF  ", b"RESO    ", b"ENV-FILT",
     b"SATURATE", b"REVERB  ", b"SHIMMER ", b"TAIL    ", b"TONE    ",
     b"FEEDBACK", b"DLY TONE", b"DLY MIX ", b"WIDTH   ", b"WOW     ", b"MOD RATE", b"MOD DEPT", b"MOD MIX ", b"SUB     ",
+    b"BLEND   ", b"SPEED   ", b"TIMING  ", b"JITTER  ", b"POS RATE", b"POS DEPT", b"SIZE RND", b"SHAPE RN", b"SMP STRT", b"SMP END ", b"GLIDE   ", b"LFO FADE",
 ];
 fn choice_name(ch: Ch) -> [u8; 8] {
     *match ch {
@@ -175,6 +194,17 @@ fn choice_name(ch: Ch) -> [u8; 8] {
         Ch::VoiceRoute => b"TO GRAIN",
         Ch::DrumKit => b"KIT     ",
         Ch::LaunchLatch => b"PADS    ",
+        Ch::DrumSound => b"SOUND   ",
+        Ch::DrumRoute => b"TO GRAIN",
+        Ch::Direction => b"DIRECT  ",
+        Ch::VoiceMode => b"VOICES  ",
+        Ch::Freeze => b"FREEZE  ",
+        Ch::LfoSync => b"SYNC    ",
+        Ch::LfoRetrig => b"RETRIG  ",
+        Ch::ArmDrum => b"DRUMS   ",
+        Ch::ArmGen => b"RHYTHM  ",
+        Ch::ArmVoice => b"VOICE   ",
+        Ch::VoiceOn => b"SPEAK   ",
     }
 }
 
@@ -191,7 +221,11 @@ pub(super) const VOICE_TRIGS: [&str; 3] = ["LOOP", "SYLLABLE", "WORD"];
 pub(super) const VOICE_MIXES: [&str; 2] = ["GRAINS+VOX", "VOX ONLY"];
 pub(super) const VOICE_LANGS: [&str; 2] = ["ITALIANO", "ENGLISH"];
 pub(super) const VOICE_ROUTES: [&str; 3] = ["NO DIRECT", "GRAINS", "BOTH"];
-pub(super) const DRUM_KITS: [&str; 8] = ["HOUSE", "TECHNO", "DUB", "BROKEN", "TRAP", "BREAK", "ELECTRO", "MINIMAL"];
+pub(super) const DRUM_KITS: [&str; 12] = ["HOUSE", "TECHNO", "DUB", "BROKEN", "TRAP", "BREAK", "ELECTRO", "MINIMAL", "808 DUB", "CLICK A", "CLICK B", "PULSE"];
+pub(super) const DRUM_SOUNDS: [&str; 3] = ["ANALOG", "808", "GLITCH"];
+pub(super) const DRUM_ROUTES: [&str; 3] = ["DIRECT", "GRAINS", "BOTH"];
+const ONOFF: [&str; 2] = ["OFF", "ON"];
+const ARMED: [&str; 2] = ["SKIP", "START"];
 pub(super) const LATCHES: [&str; 2] = ["MOMENT", "LATCH"];
 const DRUM_PARAM_NAMES: [&[u8; 8]; 14] = [b"LEVEL   ", b"TUNE    ", b"DECAY   ", b"DENSITY ", b"FILL    ", b"REV SEND", b"DUCK    ", b"DRIVE   ", b"KICK    ", b"SNARE   ", b"CLAP    ", b"C HAT   ", b"O HAT   ", b"PERC    "];
 pub(super) const CHARSET: &[u8; 38] = b" ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-";
@@ -220,7 +254,8 @@ struct Pr {
 }
 
 const PRESET_LIST: [Pr; FACTORY as usize] = [
-    Pr { name: b"INIT    ", kind: SourceKind::Morph, set: &[], filter: 0, sat: 0, rev: 1, scale: 0, mode: 1, coherent: true },
+    // Partenza: suono semplice, nessun effetto (riverbero, delay, saturazione, filtro e modulazione spenti)
+    Pr { name: b"BASIC   ", kind: SourceKind::Morph, set: &[(p::SIZE, 20000), (p::GRAINS, 14000), (p::POSITION, 5000), (p::CLOUD, 5000), (p::SPREAD, 16000), (p::ATTACK, 3000), (p::RELEASE, 12000), (p::REVERB, 0), (p::SHIMMER, 0), (p::SATURATOR, 0), (p::DLY_MIX, 0), (p::MOD_MIX, 0)], filter: 0, sat: 0, rev: 1, scale: 0, mode: 1, coherent: true },
     Pr { name: b"CLOUD   ", kind: SourceKind::Morph, set: &[(p::SIZE, 24000), (p::GRAINS, 18000), (p::POSITION, 12000), (p::CLOUD, 18000), (p::DETUNE, 3000), (p::SPREAD, 28000), (p::ATTACK, 14000), (p::RELEASE, 20000), (p::REVERB, 14000), (p::TAIL, 22000)], filter: 0, sat: 0, rev: 1, scale: 0, mode: 1, coherent: true },
     Pr { name: b"GLITCH  ", kind: SourceKind::Odd, set: &[(p::SIZE, 7000), (p::GRAINS, 30000), (p::POSITION, 8000), (p::CLOUD, 12000), (p::REVERSE, 14000), (p::SPREAD, 20000), (p::RELEASE, 6000), (p::SATURATOR, 12000)], filter: 0, sat: 2, rev: 2, scale: 0, mode: 2, coherent: false },
     Pr { name: b"PAD     ", kind: SourceKind::Formant, set: &[(p::SIZE, 28000), (p::GRAINS, 14000), (p::POSITION, 6000), (p::CLOUD, 8000), (p::SPREAD, 22000), (p::ATTACK, 20000), (p::RELEASE, 26000), (p::REVERB, 16000), (p::TAIL, 24000), (p::DIFFUSE, 8000)], filter: 1, sat: 0, rev: 0, scale: 0, mode: 1, coherent: true },
@@ -231,7 +266,9 @@ const PRESET_LIST: [Pr; FACTORY as usize] = [
     Pr { name: b"CRUSH   ", kind: SourceKind::Odd, set: &[(p::SIZE, 9000), (p::GRAINS, 28000), (p::SATURATOR, 22000), (p::POSITION, 5000), (p::CLOUD, 6000), (p::CUTOFF, 26000), (p::RELEASE, 5000)], filter: 0, sat: 2, rev: 2, scale: 0, mode: 1, coherent: true },
     Pr { name: b"WOBBLE  ", kind: SourceKind::Formant, set: &[(p::SIZE, 18000), (p::GRAINS, 24000), (p::CUTOFF, 12000), (p::RESO, 18000), (p::SPREAD, 20000), (p::RELEASE, 10000)], filter: 1, sat: 3, rev: 1, scale: 0, mode: 1, coherent: true },
     Pr { name: b"CHORD   ", kind: SourceKind::Morph, set: &[(p::SIZE, 22000), (p::GRAINS, 26000), (p::CLOUD, 2000), (p::DETUNE, 22000), (p::SPREAD, 24000), (p::ATTACK, 6000), (p::RELEASE, 18000), (p::REVERB, 10000)], filter: 0, sat: 0, rev: 0, scale: 6, mode: 1, coherent: true },
+    Pr { name: b"CLICKS  ", kind: SourceKind::Odd, set: &[(p::SIZE, 1800), (p::GRAINS, 26000), (p::TIMING, 22500), (p::POSITION, 9000), (p::POS_RATE, 31000), (p::POS_DEPTH, 24000), (p::CLOUD, 600), (p::SHAPE, 32767), (p::SPREAD, 32000), (p::PITCH, 21000), (p::DETUNE, 5000), (p::ATTACK, 0), (p::DECAY, 5000), (p::SUSTAIN, 20000), (p::RELEASE, 2500), (p::CUTOFF, 6000), (p::RESO, 12000), (p::SATURATOR, 14000), (p::REVERB, 0), (p::DLY_MIX, 6000), (p::DLY_FB, 9000), (p::DLY_TONE, 24000)], filter: 2, sat: 2, rev: 2, scale: 4, mode: 1, coherent: false },
     Pr { name: b"SWEEP   ", kind: SourceKind::Odd, set: &[(p::SIZE, 12000), (p::GRAINS, 22000), (p::CLOUD, 5000), (p::SPREAD, 22000), (p::RESO, 20000), (p::CUTOFF, 8000), (p::ENV_MOD, 30000), (p::DECAY, 20000), (p::SUSTAIN, 8000), (p::REVERB, 12000)], filter: 1, sat: 4, rev: 1, scale: 0, mode: 1, coherent: true },
+    Pr { name: b"SHIMDUB ", kind: SourceKind::Morph, set: &[(p::SIZE, 22000), (p::GRAINS, 17000), (p::POSITION, 5000), (p::CLOUD, 7000), (p::SPREAD, 22000), (p::ATTACK, 4000), (p::RELEASE, 22000), (p::REVERB, 15000), (p::SHIMMER, 17000), (p::TAIL, 27000), (p::TONE, 18000), (p::DLY_MIX, 15000), (p::DLY_FB, 21500), (p::DLY_TONE, 9000), (p::DLY_SPREAD, 14000), (p::DLY_WOW, 5000)], filter: 0, sat: 0, rev: 1, scale: 0, mode: 1, coherent: true },
 ];
 
 #[inline(never)]
@@ -247,8 +284,16 @@ fn factory(index: u8) -> Patch {
     params.scale = pr.scale;
     params.grain_mode = pr.mode;
     params.coherent = pr.coherent;
+    params.dly_div = if index % FACTORY == 13 { 5 } else { params.dly_div };
     // modulazioni di esempio per alcuni preset
+    if index % FACTORY == 0 {
+        params.mod_type = 0;
+    }
     match index % FACTORY {
+        13 => {
+            params.lfo_speed[0] = 4_000;
+            params.depth[0][p::POSITION] = 3_000;
+        }
         1 => {
             params.lfo_speed[0] = 6_000;
             params.depth[0][p::POSITION] = 6_000;
@@ -265,7 +310,14 @@ fn factory(index: u8) -> Patch {
             params.depth[0][p::CUTOFF] = 12_000;
         }
         11 => {
-            params.depth[0][p::CUTOFF] = 0;
+            // CLICKS: glitch minimale, LFO a scalini sincronizzati al tempo
+            params.lfo_sync = true;
+            params.lfo_shape = [4, 15, 8];
+            params.lfo_speed = [26_000, 22_000, 20_000];
+            params.depth[0][p::POSITION] = 14_000;
+            params.depth[1][p::PITCH] = 5_000;
+            params.depth[2][p::CUTOFF] = 9_000;
+            params.depth[2][p::SIZE] = -3_000;
         }
         _ => {}
     }
@@ -315,6 +367,11 @@ pub(super) struct Live {
     pub drum_v: [u16; 14],
     pub pad_mode: bool,
     pub latch: bool,
+    pub drum_sound: u8,
+    pub drum_route: u8,
+    pub arm_drum: bool,
+    pub arm_gen: bool,
+    pub arm_voice: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -339,6 +396,20 @@ impl Bank {
     #[inline(never)]
     pub fn new() -> Self {
         Bank { slots: [factory(0); USER as usize], saved: [false; USER as usize] }
+    }
+
+    /// Costruisce il banco direttamente in `slot` (RAM statica) senza passare dallo stack.
+    #[inline(never)]
+    pub fn init_in_place(slot: &mut core::mem::MaybeUninit<Bank>) -> &mut Bank {
+        let p = slot.as_mut_ptr();
+        // SAFETY: ogni campo viene scritto per intero prima di `assume_init_mut`.
+        unsafe {
+            for i in 0..USER as usize {
+                core::ptr::addr_of_mut!((*p).slots[i]).write(factory(0));
+            }
+            core::ptr::addr_of_mut!((*p).saved).write([false; USER as usize]);
+            slot.assume_init_mut()
+        }
     }
 }
 
@@ -371,27 +442,33 @@ impl Default for Ui {
                 dir: 0,
                 ratchet: 2,
                 v_on: false,
-                v_trig: 0,
-                v_voice: 0,
-                v_only: false,
-                v_v: [24_000, 24_000, 16_384, 16_384],
-                text: *b"CIAO MONDO                              ",
-                text_len: 10,
+                v_trig: 2,
+                v_voice: 1,
+                v_only: true,
+                v_v: [24_000, 655, 16_384, 16_384],
+                text: *b"HELLO WORLD                             ",
+                text_len: 11,
                 text_rev: 1,
-                v_lang: 0,
+                v_lang: 1,
                 v_route: 0,
                 drum_on: false,
-                drum_kit: 0,
-                drum_v: [24_000, 16_384, 16_384, 6_000, 8_000, 8_000, 12_000, 6_000, 30_000, 26_000, 24_000, 20_000, 18_000, 18_000],
+                drum_kit: 9,
+                // solo kick e snare: densita' e fill a zero, le altre voci a volume zero
+                drum_v: [24_000, 16_384, 16_384, 0, 0, 10_000, 0, 4_000, 28_000, 0, 22_000, 18_000, 14_000, 20_000],
                 pad_mode: false,
                 latch: false,
+                drum_sound: 2,
+                drum_route: 0,
+                arm_drum: true,
+                arm_gen: false,
+                arm_voice: false,
             },
             page: 0,
             preset: 0,
             lfo_sel: 0,
             saves: 0,
             cursor: 0,
-            phrase: 0,
+            phrase: 8,
         };
         let _ = &mut ui;
         ui
@@ -440,7 +517,7 @@ pub(super) fn choice_count(ch: Ch) -> u8 {
         Ch::PitchRange => 3,
         Ch::Scale => SCALE_NAMES.len() as u8,
         Ch::Touch => (NP + 1) as u8,
-        Ch::FilterType => FILTER_NAMES.len() as u8,
+        Ch::FilterType => 5, // OFF (indice 5) non e' piu' selezionabile: un filtro a meta' corsa equivale
         Ch::SatType => SAT_NAMES.len() as u8,
         Ch::RevType => REV_NAMES.len() as u8,
         Ch::ArpMode => ARP_MODES.len() as u8,
@@ -472,8 +549,12 @@ pub(super) fn choice_count(ch: Ch) -> u8 {
         Ch::ModType => MOD_TYPES,
         Ch::VoiceLang => 2,
         Ch::VoiceRoute => 3,
-        Ch::DrumKit => 8,
-        Ch::LaunchLatch => 2,
+        Ch::DrumKit => 12,
+        Ch::LaunchLatch | Ch::Freeze | Ch::LfoSync | Ch::LfoRetrig | Ch::ArmDrum | Ch::ArmGen | Ch::ArmVoice | Ch::VoiceOn => 2,
+        Ch::DrumSound => 3,
+        Ch::DrumRoute => 3,
+        Ch::Direction => DIR_NAMES.len() as u8,
+        Ch::VoiceMode => 3,
     }
 }
 
@@ -533,18 +614,34 @@ impl Ui {
         self.set_page(if self.page == 9 { PAGE_LAUNCH } else { 9 });
     }
 
-    /// PLAY: apre DRUM A e fa partire la batteria; sulle pagine drum cicla A-B. Con EDIT on/off.
-    pub fn button_drums(&mut self, shift: bool) {
-        let on_drum = self.page == PAGE_DRUM || self.page == PAGE_DRUM + 1;
-        if shift {
-            self.live.drum_on = !self.live.drum_on;
-        } else if on_drum {
-            self.set_page(if self.page == PAGE_DRUM { PAGE_DRUM + 1 } else { PAGE_DRUM });
+    /// START/STOP: avvia tutto cio' che e' abilitato (batteria, ritmo, voce) oppure ferma tutto.
+    pub fn button_start(&mut self) {
+        if self.running() {
+            self.live.drum_on = false;
+            self.live.gen_on = false;
+            self.live.v_on = false;
+            self.live.play = false;
         } else {
-            self.set_page(PAGE_DRUM);
-            self.live.drum_on = true;
+            self.live.drum_on = self.live.arm_drum;
+            self.live.gen_on = self.live.arm_gen;
+            self.live.v_on = self.live.arm_voice;
         }
         bump(&mut self.live.revision);
+    }
+
+    /// Qualcosa sta suonando da solo (batteria, ritmo o voce).
+    pub fn running(&self) -> bool {
+        self.live.drum_on || self.live.gen_on || self.live.v_on || self.live.play
+    }
+
+    /// EDIT + START: pagine START -> DRUM A -> DRUM B.
+    pub fn button_run_pages(&mut self) {
+        let next = match self.page {
+            PAGE_RUN => PAGE_DRUM,
+            PAGE_DRUM => PAGE_DRUM + 1,
+            _ => PAGE_RUN,
+        };
+        self.set_page(next);
     }
 
     pub fn button_lfo(&mut self) {
@@ -564,30 +661,34 @@ impl Ui {
         self.live.play = !self.live.play;
     }
 
-    /// ARP: apre RHYTHM A e accende il generatore; sulle pagine ritmo cicla A-B-C.
-    /// Con EDIT tenuto accende/spegne il generatore.
+    /// ARP: apre le pagine RHYTHM (A-B-C). Con EDIT abilita/disabilita il ritmo generativo allo START
+    /// (se sta gia' suonando lo accende/spegne subito).
     pub fn button_arp(&mut self, shift: bool) {
         let on_rhythm = (PAGE_RHYTHM..PAGE_RHYTHM + 3).contains(&self.page);
         if shift {
-            self.live.gen_on = !self.live.gen_on;
+            self.live.arm_gen = !self.live.arm_gen;
+            if self.running() {
+                self.live.gen_on = self.live.arm_gen;
+            }
         } else if on_rhythm {
             self.set_page(PAGE_RHYTHM + (self.page - PAGE_RHYTHM + 1) % 3);
         } else {
             self.set_page(PAGE_RHYTHM);
-            self.live.gen_on = true;
         }
     }
 
-    /// REC: apre VOICE e accende la voce; sulle pagine voce cicla VOICE-TEXT. Con EDIT acceso/spento.
+    /// REC: apre VOICE e TEXT. Con EDIT abilita/disabilita la voce parlante allo START.
     pub fn button_voice(&mut self, shift: bool) {
         let on_voice = self.page == PAGE_VOICE || self.page == PAGE_TEXT;
         if shift {
-            self.live.v_on = !self.live.v_on;
+            self.live.arm_voice = !self.live.arm_voice;
+            if self.running() {
+                self.live.v_on = self.live.arm_voice;
+            }
         } else if on_voice {
             self.set_page(if self.page == PAGE_VOICE { PAGE_TEXT } else { PAGE_VOICE });
         } else {
             self.set_page(PAGE_VOICE);
-            self.live.v_on = true;
         }
         bump(&mut self.live.revision);
     }
@@ -666,6 +767,17 @@ impl Ui {
             Ch::VoiceRoute => self.live.v_route,
             Ch::DrumKit => self.live.drum_kit,
             Ch::LaunchLatch => u8::from(self.live.latch),
+            Ch::DrumSound => self.live.drum_sound,
+            Ch::DrumRoute => self.live.drum_route,
+            Ch::Direction => p.direction,
+            Ch::VoiceMode => p.voice_mode,
+            Ch::Freeze => u8::from(p.freeze),
+            Ch::LfoSync => u8::from(p.lfo_sync),
+            Ch::LfoRetrig => u8::from(p.lfo_retrig),
+            Ch::ArmDrum => u8::from(self.live.arm_drum),
+            Ch::ArmGen => u8::from(self.live.arm_gen),
+            Ch::ArmVoice => u8::from(self.live.arm_voice),
+            Ch::VoiceOn => u8::from(self.live.v_on),
         }
     }
 
@@ -716,6 +828,12 @@ impl Ui {
             Ch::VoiceRoute => VOICE_ROUTES[v],
             Ch::DrumKit => DRUM_KITS[v],
             Ch::LaunchLatch => LATCHES[v],
+            Ch::DrumSound => DRUM_SOUNDS[v],
+            Ch::DrumRoute => DRUM_ROUTES[v],
+            Ch::Direction => DIR_NAMES[v],
+            Ch::VoiceMode => VOICE_MODES[v],
+            Ch::Freeze | Ch::LfoSync | Ch::LfoRetrig | Ch::VoiceOn => ONOFF[v],
+            Ch::ArmDrum | Ch::ArmGen | Ch::ArmVoice => ARMED[v],
         }
     }
 
@@ -763,6 +881,17 @@ impl Ui {
             Ch::VoiceRoute => self.live.v_route = v,
             Ch::DrumKit => self.live.drum_kit = v,
             Ch::LaunchLatch => self.live.latch = v == 1,
+            Ch::DrumSound => self.live.drum_sound = v,
+            Ch::DrumRoute => self.live.drum_route = v,
+            Ch::Direction => p.direction = v,
+            Ch::VoiceMode => p.voice_mode = v,
+            Ch::Freeze => p.freeze = v == 1,
+            Ch::LfoSync => p.lfo_sync = v == 1,
+            Ch::LfoRetrig => p.lfo_retrig = v == 1,
+            Ch::ArmDrum => self.live.arm_drum = v == 1,
+            Ch::ArmGen => self.live.arm_gen = v == 1,
+            Ch::ArmVoice => self.live.arm_voice = v == 1,
+            Ch::VoiceOn => self.live.v_on = v == 1,
             Ch::TextCur => self.cursor = v,
             Ch::TextChar => {
                 self.live.text[usize::from(self.cursor)] = CHARSET[usize::from(v)];
@@ -778,6 +907,8 @@ impl Ui {
             }
             Ch::TextPhrase => {
                 self.phrase = v;
+                // le frasi 1-8 sono italiane, le altre inglesi
+                self.live.v_lang = u8::from(v >= 8);
                 let ph = PHRASES[usize::from(v)];
                 self.live.text = [b' '; TEXT_LEN];
                 self.live.text[..ph.len()].copy_from_slice(ph);
@@ -1253,7 +1384,7 @@ const fn pat(s: &[u8; 16]) -> u16 {
 }
 
 /// Ogni kit: cassa, rullante, clap, hat chiusa, hat aperta, perc.
-const KITS: [[u16; DRUM_VOICES]; 8] = [
+const KITS: [[u16; DRUM_VOICES]; 12] = [
     [pat(b"x...x...x...x..."), pat(b"................"), pat(b"....x.......x..."), pat(b"x.x.x.x.x.x.x.x."), pat(b"..x...x...x...x."), pat(b"...x......x.....")],
     [pat(b"x...x...x...x..."), pat(b"................"), pat(b"............x..."), pat(b"x.x.x.x.x.x.x.x."), pat(b"..x...x...x...x."), pat(b"..x..x..x..x..x.")],
     [pat(b"x.......x.....x."), pat(b"........x......."), pat(b"............x..."), pat(b"..x...x...x...x."), pat(b"......x.......x."), pat(b"...x.......x....")],
@@ -1262,9 +1393,16 @@ const KITS: [[u16; DRUM_VOICES]; 8] = [
     [pat(b"x.x.......xx...."), pat(b"....x..x.x..x..x"), pat(b"................"), pat(b"x.x.x.x.x.x.x.x."), pat(b"..............x."), pat(b"................")],
     [pat(b"x..x..x...x..x.."), pat(b"....x.......x..."), pat(b"....x.......x..."), pat(b"x.x.x.x.x.x.x.x."), pat(b"..x...x...x...x."), pat(b"..x.x..x..x.x...")],
     [pat(b"x...x.......x..."), pat(b"............x..."), pat(b"....x..........."), pat(b"..x...x...x...x."), pat(b"................"), pat(b"x..x....x..x...x")],
+    [pat(b"x.....x...x....."), pat(b"................"), pat(b"................"), pat(b"................"), pat(b"................"), pat(b"................")],
+    // CLICK A: impulsi radi e click irregolari
+    [pat(b"x..x....x.x....."), pat(b"................"), pat(b"....x.......x..x"), pat(b"..x...x.x...x.x."), pat(b"................"), pat(b"......x.........")],
+    // CLICK B: fitto, tick continui e zap
+    [pat(b"x.......x......."), pat(b"....x..x....x..."), pat(b"x.xx.x.xx..x.xx."), pat(b"xxxxxxxxxxxxxxxx"), pat(b"...x.......x...."), pat(b"..x..x.x...x.x..")],
+    // PULSE: polso regolare di impulsi gravi con ping
+    [pat(b"x.x.x.x.x.x.x.x."), pat(b"................"), pat(b"................"), pat(b"...x...x...x...x"), pat(b"................"), pat(b"........x.......")],
 ];
 pub(super) fn kit_mask(kit: u8, voice: usize) -> u16 {
-    KITS[usize::from(kit % 8)][voice % DRUM_VOICES]
+    KITS[usize::from(kit) % KITS.len()][voice % DRUM_VOICES]
 }
 
 /// Vista della batteria per il display.
@@ -1346,7 +1484,7 @@ impl DrumSeq {
             return out;
         }
         let step = self.step;
-        let kit = &KITS[usize::from(live.drum_kit % 8)];
+        let kit = &KITS[usize::from(live.drum_kit) % KITS.len()];
         let density = u32::from(live.drum_v[3]);
         // probabilita' dei colpi fantasma per voce (su 32768)
         let ghost = [density * 12 / 100, density * 10 / 100, 0, density * 6 / 10, density * 2 / 10, density * 35 / 100];
@@ -1464,6 +1602,8 @@ impl Glue {
             drive: d[7],
             duck: d[6],
             rev: d[5],
+            sound: live.drum_sound,
+            route: live.drum_route,
         });
         let dv = self.drums.tick(live, perf);
         for (v, vel) in dv.iter().enumerate() {
@@ -1826,9 +1966,13 @@ mod gen_tests {
         let mut ui = Ui::default();
         ui.button_arp(false);
         assert_eq!(ui.page, PAGE_RHYTHM);
+        assert!(!ui.live.gen_on, "ARP apre solo la pagina");
+        ui.button_arp(true);
+        assert!(ui.live.arm_gen && !ui.live.gen_on);
+        ui.button_start();
         assert!(ui.live.gen_on);
         ui.button_arp(true);
-        assert!(!ui.live.gen_on);
+        assert!(!ui.live.arm_gen && !ui.live.gen_on, "con EDIT si disattiva anche in marcia");
     }
 }
 
@@ -1946,7 +2090,7 @@ mod rich_tests {
         let mut ui = Ui::default();
         ui.button_voice(false);
         assert_eq!(ui.page, PAGE_VOICE);
-        assert!(ui.live.v_on);
+        assert!(!ui.live.v_on);
         ui.button_voice(false);
         assert_eq!(ui.page, PAGE_TEXT);
         let rev = ui.live.text_rev;
@@ -1973,8 +2117,8 @@ mod rich_tests {
         assert_eq!(ui.live.text[1], b'Z');
         // frase preset
         ui.turn_knobs([0, 0, 0, 1], false, false);
-        assert_eq!(ui.phrase, 1);
-        assert_eq!(&ui.live.text[..9], b"ELETTRONI");
+        assert_eq!(ui.phrase, 9);
+        assert_eq!(&ui.live.text[..9], b"THE MACHI");
         ui.button_voice(true);
         assert!(!ui.live.v_on);
     }
@@ -1984,6 +2128,8 @@ mod rich_tests {
         let mut ui = Ui::default();
         ui.live.v_on = true;
         ui.live.v_only = true;
+        ui.live.v_trig = 0;
+        ui.live.v_v[1] = 24_000;
         ui.live.revision += 1;
         let mut engine = Box::new(Engine::new(3));
         let mut glue = Glue::default();
@@ -2027,13 +2173,21 @@ mod rich_tests {
         assert!(ui.live.pad_mode);
         ui.button_glo();
         assert!(!ui.live.pad_mode);
-        ui.button_drums(false);
-        assert!(ui.live.drum_on);
+        // START avvia solo cio' che e' abilitato (all'inizio: la batteria), STOP ferma tutto
+        assert!(!ui.running());
+        ui.button_start();
+        assert!(ui.live.drum_on && !ui.live.gen_on && !ui.live.v_on && ui.running());
+        ui.button_start();
+        assert!(!ui.running());
+        ui.button_arp(true);
+        ui.button_voice(true);
+        ui.button_start();
+        assert!(ui.live.drum_on && ui.live.gen_on && ui.live.v_on);
+        ui.button_start();
+        assert!(!ui.live.drum_on && !ui.live.gen_on && !ui.live.v_on);
         let p0 = ui.page;
-        ui.button_drums(false);
+        ui.button_run_pages();
         assert_ne!(ui.page, p0);
-        ui.button_drums(true);
-        assert!(!ui.live.drum_on);
         for k in 0..DRUM_KITS.len() {
             for v in 0..6 {
                 let _ = kit_mask(k as u8, v);
@@ -2048,5 +2202,100 @@ mod size_probe {
     #[test]
     fn sizes() {
         eprintln!("SIZES glue={} ui={} live={} bank={} drumseq={}", core::mem::size_of::<Glue>(), core::mem::size_of::<Ui>(), core::mem::size_of::<Live>(), core::mem::size_of::<Bank>(), core::mem::size_of::<DrumSeq>());
+    }
+}
+
+#[cfg(test)]
+mod fuzz_ui {
+    use super::*;
+
+    struct R(u32);
+    impl R {
+        fn n(&mut self) -> u32 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 17;
+            self.0 ^= self.0 << 5;
+            self.0
+        }
+        fn r(&mut self, m: u32) -> u32 {
+            self.n() % m
+        }
+    }
+
+    #[test]
+    fn random_ui_events_do_not_panic() {
+        for seed in 1u32..=40 {
+            let mut rng = R(seed.wrapping_mul(2_246_822_519) | 1);
+            let mut ui = Ui::default();
+            let bank = Bank::new();
+            let mut glue = Glue::default();
+            let mut engine = Box::new(Engine::new(seed));
+            let mut held = 0u32;
+            let vel = [100u8; KEYS];
+            let mut buf = [[0i32; 2]; 128];
+            for _ in 0..4000 {
+                match rng.r(16) {
+                    0 => ui.button_fx(),
+                    1 => ui.button_glo(),
+                    2 => { if rng.r(2) == 1 { ui.button_run_pages() } else { ui.button_start() } }
+                    3 => ui.button_lfo(),
+                    4 => ui.turn_kind(rng.r(9) as i8 - 4),
+                    5 => ui.toggle_quantize(),
+                    6 => ui.toggle_play(),
+                    7 => ui.button_arp(rng.r(2) == 1),
+                    8 => ui.button_voice(rng.r(2) == 1),
+                    9 => ui.toggle_arp(),
+                    10 => ui.shift_octave(rng.r(3) as i8 - 1),
+                    11 => ui.turn_page(rng.r(5) as i8 - 2),
+                    12 => ui.turn_preset(rng.r(5) as i8 - 2, &bank),
+                    13 => {
+                        if rng.r(3) == 0 {
+                            ui.load_preset(rng.r(PRESETS as u32) as u8, &bank);
+                        } else {
+                            ui.set_page(rng.r(24) as u8);
+                        }
+                    }
+                    14 => {
+                        let d = [rng.r(41) as i8 - 20, rng.r(41) as i8 - 20, rng.r(41) as i8 - 20, rng.r(41) as i8 - 20];
+                        ui.turn_knobs(d, rng.r(2) == 1, rng.r(8) == 0);
+                    }
+                    _ => held = rng.n() & ((1u32 << KEYS) - 1),
+                }
+                glue.apply(&mut engine, held, &vel, &ui.live, rng.r(256) as u8);
+                if rng.r(4) == 0 {
+                    engine.render(&mut buf);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod play_probe {
+    use super::*;
+
+    /// Come sul dispositivo: preset di default, PLAY, poi tanti blocchi con il carico che sale e scende.
+    #[test]
+    fn play_default_with_shedding_never_panics() {
+        for kit in 0..12u8 {
+            for sound in 0..3u8 {
+                for route in 0..3u8 {
+                    let mut ui = Ui::default();
+                    ui.live.drum_kit = kit;
+                    ui.live.drum_sound = sound;
+                    ui.live.drum_route = route;
+                    ui.button_start();
+                    let mut engine = Box::new(Engine::new(7));
+                    let mut glue = Glue::default();
+                    let vel = [100u8; KEYS];
+                    let mut block = [[0i32; 2]; 128];
+                    for b in 0..3000u32 {
+                        engine.set_shed(((b / 37) % 4) as u8);
+                        glue.apply(&mut engine, if route > 0 && b % 400 < 200 { 1 << 5 } else { 0 }, &vel, &ui.live, 0);
+                        engine.render(&mut block);
+                    }
+                }
+            }
+        }
     }
 }

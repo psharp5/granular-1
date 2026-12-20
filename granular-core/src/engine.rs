@@ -12,7 +12,7 @@ use crate::source::{self, SourceKind, PERIOD, SOURCE_LEN};
 const ENV_ONE: u32 = 1 << 24;
 const PERIOD_Q16: u32 = (PERIOD as u32) << 16;
 
-pub const NP: usize = 32;
+pub const NP: usize = 44;
 /// Indici dei parametri continui (0..=32767).
 pub mod p {
     pub const SIZE: usize = 0;
@@ -47,9 +47,39 @@ pub mod p {
     pub const MOD_DEPTH: usize = 29;
     pub const MOD_MIX: usize = 30;
     pub const SUB: usize = 31;
+    /// Texture Lab: mix campione diretto / grani (32767 = solo grani).
+    pub const BLEND: usize = 32;
+    /// Velocita' di lettura dei grani (centro = 1x, da 1/4x a 4x).
+    pub const SPEED: usize = 33;
+    /// Tempo di generazione: sinistra piu' rado, centro LUSH, destra sincronizzato al tempo.
+    pub const TIMING: usize = 34;
+    pub const JITTER: usize = 35;
+    /// Posizione casuale: velocita' e profondita'.
+    pub const POS_RATE: usize = 36;
+    pub const POS_DEPTH: usize = 37;
+    pub const SIZE_RND: usize = 38;
+    pub const SHAPE_RND: usize = 39;
+    /// Intervallo del campione usato.
+    pub const SMP_START: usize = 40;
+    pub const SMP_END: usize = 41;
+    pub const GLIDE: usize = 42;
+    /// Tempo di fade-in degli LFO.
+    pub const LFO_FADE: usize = 43;
 }
 
 pub const GRAIN_MODES: [&str; 3] = ["DUAL", "CONST", "RANDOM"];
+
+/// Direzione di scansione e lettura (come Texture Lab): (scansione, lettura).
+/// scansione: 0 avanti, 1 indietro, 2 avanti-indietro, 3 indietro-avanti, 4 casuale.
+/// lettura: 0 avanti, 1 indietro, 2 casuale, 3 alternata.
+pub const DIR_TABLE: [(u8, u8); 16] = [
+    (0, 0), (0, 1), (1, 0), (1, 1), (0, 2), (1, 2), (2, 0), (2, 1), (2, 3), (2, 2), (3, 0), (3, 1), (3, 3), (3, 2), (4, 2), (5, 0),
+];
+pub const DIR_NAMES: [&str; 16] = [
+    "->.->", "->.<-", "<-.->", "<-.<-", "->.RN", "<-.RN", "><.->", "><.<-", "><.><", "><.RN", "<>.->", "<>.<-", "<>.<>", "<>.RN", "RANDOM", "FIXED",
+];
+/// Modi voce: poli, mono, legato.
+pub const VOICE_MODES: [&str; 3] = ["POLY", "MONO", "LEGATO"];
 
 /// Un patch completo: continui, tipi, LFO e matrice di modulazione.
 #[derive(Clone, Copy, Debug)]
@@ -69,6 +99,16 @@ pub struct Params {
     pub mod_type: u8,
     /// 0 = nessuna, altrimenti indice parametro + 1.
     pub pressure_dest: u8,
+    /// Direzione scansione/lettura (indice in `DIR_TABLE`).
+    pub direction: u8,
+    /// Posizione congelata: ignora LFO e posizione casuale.
+    pub freeze: bool,
+    /// 0 poli, 1 mono, 2 legato.
+    pub voice_mode: u8,
+    /// LFO sincronizzati al tempo.
+    pub lfo_sync: bool,
+    /// Gli LFO ripartono a ogni nota.
+    pub lfo_retrig: bool,
     pub lfo_speed: [u16; 3],
     pub lfo_shape: [u8; 3],
     pub depth: [[i16; NP]; 3],
@@ -83,6 +123,10 @@ impl Params {
         v[p::PITCH] = 16_384;
         v[p::CLOUD] = 4_000;
         v[p::SPREAD] = 12_000;
+        v[p::BLEND] = 32_767;
+        v[p::SPEED] = 16_384;
+        v[p::TIMING] = 16_384;
+        v[p::SMP_END] = 32_767;
         v[p::SHAPE] = 0;
         v[p::VOLUME] = 24_000;
         v[p::ATTACK] = 1_500;
@@ -111,6 +155,11 @@ impl Params {
             dly_div: 3,
             mod_type: 1,
             pressure_dest: 0,
+            direction: 15,
+            freeze: false,
+            voice_mode: 0,
+            lfo_sync: false,
+            lfo_retrig: false,
             lfo_speed: [12_000, 16_000, 20_000],
             lfo_shape: [0, 1, 4],
             depth: [[0; NP]; 3],
@@ -146,10 +195,11 @@ struct Grain {
     lk: i32,
     f1: i32,
     f2: i32,
+    shp: i32,
 }
 
 impl Grain {
-    const EMPTY: Grain = Grain { active: false, pos: 0, inc: 0, env_ph: 0, env_inc: 0, gl: 0, gr: 0, pan: 0, lk: 0, f1: 0, f2: 0 };
+    const EMPTY: Grain = Grain { active: false, pos: 0, inc: 0, env_ph: 0, env_inc: 0, gl: 0, gr: 0, pan: 0, lk: 0, f1: 0, f2: 0, shp: 0 };
 }
 
 #[derive(Clone, Copy)]
@@ -166,10 +216,14 @@ struct Voice {
     osc: u32,
     sub: u32,
     sub_inc: u32,
+    /// Fase di lettura del campione diretto (Q16).
+    sph: u32,
+    /// Scostamento di glide in cent verso la nota (decade a 0).
+    bend: i32,
 }
 
 impl Voice {
-    const EMPTY: Voice = Voice { active: false, gate: false, stage: 3, note: 0, vel: 0, level: 0, timer: 0, age: 0, ratio: 0, osc: 0, sub: 0, sub_inc: 0 };
+    const EMPTY: Voice = Voice { active: false, gate: false, stage: 3, note: 0, vel: 0, level: 0, timer: 0, age: 0, ratio: 0, osc: 0, sub: 0, sub_inc: 0, sph: 0, bend: 0 };
 }
 
 pub struct GranularEngine<const GRAINS: usize, const VOICES: usize> {
@@ -188,6 +242,8 @@ pub struct GranularEngine<const GRAINS: usize, const VOICES: usize> {
     scatter: u32,
     rec: usize,
     rec_hold: u32,
+    /// la batteria sta scrivendo nel buffer sorgente dei grani
+    drum_src: bool,
     vox_src: bool,
     lfos: Lfos,
     rng: Rng,
@@ -196,6 +252,8 @@ pub struct GranularEngine<const GRAINS: usize, const VOICES: usize> {
     reverb_on: bool,
     pressure: i32,
     last_peak: i32,
+    /// blocchi consecutivi di silenzio completo (0 = attivo): oltre 64 il motore dorme
+    quiet: u8,
     // derivati per blocco
     size_samples: u32,
     interval_q16: u32,
@@ -208,6 +266,16 @@ pub struct GranularEngine<const GRAINS: usize, const VOICES: usize> {
     norm_q15: i32,
     shape: i32,
     age_counter: u32,
+    reg_s: u32,
+    reg_len: u32,
+    scan_off: i32,
+    scan_dir: i32,
+    pos_rnd: i32,
+    pos_target: i32,
+    pos_timer: u32,
+    blend_q15: i32,
+    flip: bool,
+    shed: u8,
 }
 
 impl<const GRAINS: usize, const VOICES: usize> GranularEngine<GRAINS, VOICES> {
@@ -228,6 +296,7 @@ impl<const GRAINS: usize, const VOICES: usize> GranularEngine<GRAINS, VOICES> {
             scatter: 0,
             rec: 0,
             rec_hold: 0,
+            drum_src: false,
             vox_src: false,
             lfos: Lfos::new(),
             rng: Rng::new(seed),
@@ -236,6 +305,7 @@ impl<const GRAINS: usize, const VOICES: usize> GranularEngine<GRAINS, VOICES> {
             reverb_on: true,
             pressure: 0,
             last_peak: 0,
+            quiet: 0,
             size_samples: 4_000,
             interval_q16: 1 << 24,
             jitter: 0,
@@ -247,6 +317,16 @@ impl<const GRAINS: usize, const VOICES: usize> GranularEngine<GRAINS, VOICES> {
             norm_q15: 32_767,
             shape: 0,
             age_counter: 0,
+            reg_s: 0,
+            reg_len: SOURCE_LEN as u32,
+            scan_off: 0,
+            scan_dir: 1,
+            pos_rnd: 0,
+            pos_target: 0,
+            pos_timer: 0,
+            blend_q15: 32_767,
+            flip: false,
+            shed: 0,
         }
     }
 
@@ -274,6 +354,9 @@ impl<const GRAINS: usize, const VOICES: usize> GranularEngine<GRAINS, VOICES> {
             core::ptr::addr_of_mut!((*p).sustain).write(32_767);
             core::ptr::addr_of_mut!((*p).level_q15).write(16_000);
             core::ptr::addr_of_mut!((*p).norm_q15).write(32_767);
+            core::ptr::addr_of_mut!((*p).reg_len).write(SOURCE_LEN as u32);
+            core::ptr::addr_of_mut!((*p).scan_dir).write(1);
+            core::ptr::addr_of_mut!((*p).blend_q15).write(32_767);
             for v in 0..VOICES {
                 core::ptr::addr_of_mut!((*p).voices[v]).write(Voice::EMPTY);
             }
@@ -284,6 +367,7 @@ impl<const GRAINS: usize, const VOICES: usize> GranularEngine<GRAINS, VOICES> {
     /// Configurazione della voce parlante.
     pub fn set_speech_cfg(&mut self, cfg: &SpeechCfg) {
         self.speech.set_cfg(cfg);
+        self.quiet = 0;
     }
 
     pub fn set_speech_text(&mut self, text: &[u8]) {
@@ -293,6 +377,7 @@ impl<const GRAINS: usize, const VOICES: usize> GranularEngine<GRAINS, VOICES> {
     /// Una nota ha avviato la prossima sillaba/parola (modi KEY).
     pub fn speech_trigger(&mut self, note: u8) {
         self.speech.trigger(note);
+        self.quiet = 0;
     }
 
     /// Intonazione della voce in modo LOOP.
@@ -316,6 +401,7 @@ impl<const GRAINS: usize, const VOICES: usize> GranularEngine<GRAINS, VOICES> {
 
     pub fn drum_trigger(&mut self, voice: usize, vel: u8) {
         self.drums.trigger(voice, vel);
+        self.quiet = 0;
     }
 
     /// Bit delle voci batteria che stanno suonando.
@@ -332,6 +418,12 @@ impl<const GRAINS: usize, const VOICES: usize> GranularEngine<GRAINS, VOICES> {
         self.kick = [position, cutoff];
     }
 
+    /// Riduzione del carico (0 = niente, 3 = massima): meno voci che generano grani, interpolazione
+    /// lineare, niente campione diretto, riverbero spento. Si usa quando il blocco audio rischia di sforare.
+    pub fn set_shed(&mut self, level: u8) {
+        self.shed = level.min(3);
+    }
+
     /// Disattiva riverbero e shimmer (variante lite).
     pub fn set_reverb_enabled(&mut self, on: bool) {
         self.reverb_on = on;
@@ -340,6 +432,7 @@ impl<const GRAINS: usize, const VOICES: usize> GranularEngine<GRAINS, VOICES> {
     pub fn build_source(&mut self, kind: SourceKind) {
         self.kind = kind;
         self.vox_src = false;
+        self.drum_src = false;
         source::build(kind, &mut self.src);
     }
 
@@ -367,8 +460,34 @@ impl<const GRAINS: usize, const VOICES: usize> GranularEngine<GRAINS, VOICES> {
     }
 
     pub fn note_on(&mut self, note: u8, velocity: u8) {
+        self.quiet = 0;
         let vel = (velocity.min(127) as i32 * 32_767) / 127;
+        let mode = self.params.voice_mode;
+        if self.params.lfo_retrig {
+            self.lfos.retrigger();
+        }
         let mut idx = self.voices.iter().position(|v| v.active && v.note == note);
+        if mode != 0 {
+            // mono / legato: una sola voce (indice 0); le altre vengono rilasciate
+            for (k, v) in self.voices.iter_mut().enumerate() {
+                if k != 0 && v.active {
+                    v.gate = false;
+                    v.stage = 3;
+                }
+            }
+            let old = self.voices[0];
+            if mode == 2 && old.active && old.gate {
+                // legato: non ritrigga, scivola alla nuova nota
+                let diff = (i32::from(old.note) - i32::from(note)) * 100 + old.bend;
+                let v = &mut self.voices[0];
+                v.note = note;
+                v.bend = diff;
+                v.vel = vel;
+                v.ratio = pitch_ratio_q16(note, diff);
+                return;
+            }
+            idx = Some(0);
+        }
         if idx.is_none() {
             idx = self.voices.iter().position(|v| !v.active);
         }
@@ -385,6 +504,8 @@ impl<const GRAINS: usize, const VOICES: usize> GranularEngine<GRAINS, VOICES> {
             best
         });
         self.age_counter = self.age_counter.wrapping_add(1);
+        let prev = self.voices[i];
+        let bend = if mode != 0 && prev.active { (i32::from(prev.note) - i32::from(note)) * 100 + prev.bend } else { 0 };
         self.voices[i] = Voice {
             active: true,
             gate: true,
@@ -394,7 +515,9 @@ impl<const GRAINS: usize, const VOICES: usize> GranularEngine<GRAINS, VOICES> {
             level: 0,
             timer: 0,
             age: self.age_counter,
-            ratio: pitch_ratio_q16(note, 0),
+            ratio: pitch_ratio_q16(note, bend),
+            sph: 0,
+            bend,
             osc: 0,
             sub: 0,
             sub_inc: ((u64::from(pitch_ratio_q16(note, 0)) * 4_294_967_296) / (PERIOD as u64 * 65_536 * 2)) as u32,
@@ -463,14 +586,36 @@ impl<const GRAINS: usize, const VOICES: usize> GranularEngine<GRAINS, VOICES> {
         for i in 0..NP {
             let mut x = i32::from(prm.v[i]);
             for l in 0..3 {
-                x += (i32::from(prm.depth[l][i]) * self.lfos.value[l]) >> 15;
+                x += (i32::from(prm.depth[l][i]) * ((self.lfos.value[l] * self.lfos.gain) >> 15)) >> 15;
             }
             if usize::from(prm.pressure_dest) == i + 1 {
                 x += self.pressure;
             }
             self.pe[i] = x.clamp(0, 32_767) as u16;
         }
-        self.pe[p::POSITION] = (i32::from(self.pe[p::POSITION]) + self.kick[0]).rem_euclid(32_768) as u16;
+        // fade-in degli LFO sulle destinazioni del campione e posizione casuale
+        let mut posn = i32::from(self.pe[p::POSITION]);
+        if self.params.freeze {
+            posn = i32::from(self.params.v[p::POSITION]);
+        } else {
+            // posizione casuale: ogni periodo estrae un nuovo bersaglio, lo raggiunge con una rampa
+            let rate = i32::from(self.pe[p::POS_RATE]);
+            let depth = i32::from(self.pe[p::POS_DEPTH]);
+            if depth > 0 {
+                let period = (88_200 - ((rate * 2_625) >> 10)).max(2_200) as u32;
+                self.pos_timer += 128;
+                if self.pos_timer >= period {
+                    self.pos_timer = 0;
+                    self.pos_target = (self.rng.bipolar_q15() * depth) >> 15;
+                }
+                self.pos_rnd += (self.pos_target - self.pos_rnd) >> 3;
+                posn += self.pos_rnd;
+            } else {
+                self.pos_rnd = 0;
+            }
+            posn += self.kick[0];
+        }
+        self.pe[p::POSITION] = posn.rem_euclid(32_768) as u16;
         self.pe[p::CUTOFF] = (i32::from(self.pe[p::CUTOFF]) + self.kick[1]).clamp(0, 32_767) as u16;
         self.kick[0] -= self.kick[0] >> 3;
         self.kick[1] -= self.kick[1] >> 3;
@@ -512,9 +657,27 @@ impl<const GRAINS: usize, const VOICES: usize> GranularEngine<GRAINS, VOICES> {
             1 => (map_exp(g, 256, 27_238), 0),
             _ => (map_exp(g, 256, 27_238), 24_000),
         };
-        self.jitter = jitter;
+        self.jitter = (jitter + ((i32::from(pe[p::JITTER]) * 30_000) >> 15)).min(32_000);
         let rate_q8 = rate_q8.max(256);
-        self.interval_q16 = ((u64::from(SAMPLE_RATE) * 65_536 * 256) / u64::from(rate_q8)) as u32;
+        let mut interval = ((u64::from(SAMPLE_RATE) * 65_536 * 256) / u64::from(rate_q8)) as u32;
+        // TIMING: a sinistra rado (fino a 8x), al centro LUSH (solo densita'), a destra griglia sul tempo
+        let tm = i32::from(pe[p::TIMING]);
+        if tm < 16_000 {
+            let mult = 256 + ((16_000 - tm) * 7 * 256) / 16_000; // Q8: 1x..8x
+            interval = ((u64::from(interval) * mult as u64) >> 8).min(u64::from(u32::MAX / 2)) as u32;
+        } else if tm > 17_000 {
+            const DIVS: [(u32, u32); 8] = [(1, 8), (1, 6), (1, 4), (1, 3), (1, 2), (1, 1), (2, 1), (4, 1)];
+            let k = (((tm - 17_000) * 8) / 15_768).clamp(0, 7) as usize;
+            let (n, d) = DIVS[k];
+            interval = (self.beat.saturating_mul(n) / d).max(32).saturating_mul(65_536 / 1).min(u32::MAX / 2);
+        }
+        self.interval_q16 = interval;
+        // intervallo del campione e mix campione/grani
+        let rs = ((u32::from(pe[p::SMP_START]) * SOURCE_LEN as u32) >> 15).min(SOURCE_LEN as u32 - 64);
+        let re = ((u32::from(pe[p::SMP_END]) * SOURCE_LEN as u32) >> 15).clamp(rs + 64, SOURCE_LEN as u32);
+        self.reg_s = rs;
+        self.reg_len = re - rs;
+        self.blend_q15 = i32::from(pe[p::BLEND]);
         let att = map_exp(pe[p::ATTACK], 44, 44_933).max(1);
         let dec = map_exp(pe[p::DECAY], 441, 36_044).max(1);
         let rel = map_exp(pe[p::RELEASE], 441, 36_044).max(1);
@@ -555,12 +718,33 @@ impl<const GRAINS: usize, const VOICES: usize> GranularEngine<GRAINS, VOICES> {
         }
 
         // posizione
-        let base = (u32::from(pe[p::POSITION]) * SOURCE_LEN as u32) >> 15;
+        let reg = self.reg_len.max(1) as i32;
+        let base = (u32::from(pe[p::POSITION]) as i32 * reg) >> 15;
         let jitter = self.rng.bipolar_q15().clamp(-32_767, 32_767);
-        let off = (((jitter * i32::from(pe[p::CLOUD])) >> 15) * (SOURCE_LEN as i32 / 2)) >> 15;
-        let mut idx = (base as i32 + off).rem_euclid(SOURCE_LEN as i32) as u32;
+        let off = (((jitter * i32::from(pe[p::CLOUD])) >> 15) * (reg / 2)) >> 15;
+        // scansione: la posizione scorre a ogni grano nella direzione scelta
+        let (scan, play) = DIR_TABLE[usize::from(prm.direction) % DIR_TABLE.len()];
+        let step = (reg / 48).max(1);
+        match scan {
+            0 => self.scan_off += step,
+            1 => self.scan_off -= step,
+            2 | 3 => {
+                self.scan_off += self.scan_dir * step;
+                if self.scan_off > reg / 2 || self.scan_off < -(reg / 2) {
+                    self.scan_dir = -self.scan_dir;
+                }
+                if scan == 3 && self.scan_off == 0 {
+                    self.scan_dir = -self.scan_dir;
+                }
+            }
+            4 => self.scan_off = (self.rng.bipolar_q15() * reg) >> 16,
+            _ => self.scan_off = 0,
+        }
+        self.scan_off = self.scan_off.clamp(-reg, reg);
+        let rel = (base + off + self.scan_off).rem_euclid(reg) as u32;
+        let mut idx = self.reg_s + rel;
         let mut start = idx << 16;
-        if prm.coherent && !self.vox_src {
+        if prm.coherent && !self.vox_src && !self.drum_src {
             idx = (idx / PERIOD as u32) * PERIOD as u32;
             start = (idx << 16) + v.osc;
         }
@@ -571,11 +755,14 @@ impl<const GRAINS: usize, const VOICES: usize> GranularEngine<GRAINS, VOICES> {
         let cj = self.rng.bipolar_q15().clamp(-32_767, 32_767);
         let det_q8 = (((cj * i32::from(pe[p::DETUNE])) >> 15) * 12 * 256) >> 15;
         let semis_q8 = off_q8 + det_q8;
-        let cents = if prm.scale > 0 {
+        let mut cents = if prm.scale > 0 {
             snap_semitones((semis_q8 + 128) >> 8, prm.scale) * 100
         } else {
             (semis_q8 * 100) >> 8
         };
+        // SPEED: lettura da 1/4x a 4x (+-24 semitoni)
+        cents += ((i32::from(pe[p::SPEED]) - 16_384) * 2_400) / 16_384;
+        cents += v.bend;
         let mut ratio = pitch_ratio_q16(v.note, cents) as i32;
         if self.perf & pf::OCTUP != 0 {
             ratio *= 2;
@@ -589,7 +776,14 @@ impl<const GRAINS: usize, const VOICES: usize> GranularEngine<GRAINS, VOICES> {
         if self.tape < 65_536 {
             ratio = ((i64::from(ratio) * i64::from(self.tape)) >> 16) as i32;
         }
-        let rev = (self.rng.uniform_q15() as u32) < u32::from(pe[p::REVERSE]);
+        self.flip = !self.flip;
+        let dir_rev = match play {
+            1 => true,
+            2 => self.rng.uniform_q15() & 1 == 1,
+            3 => self.flip,
+            _ => false,
+        };
+        let rev = dir_rev || (self.rng.uniform_q15() as u32) < u32::from(pe[p::REVERSE]);
         let inc = if rev { -ratio } else { ratio };
 
         let amp = {
@@ -607,22 +801,50 @@ impl<const GRAINS: usize, const VOICES: usize> GranularEngine<GRAINS, VOICES> {
             pos: start,
             inc,
             env_ph: 0,
-            env_inc: ENV_ONE / self.size_samples.max(1),
+            env_inc: ENV_ONE / {
+                let sr = (self.rng.bipolar_q15().clamp(-32_767, 32_767) * i32::from(pe[p::SIZE_RND])) >> 15;
+                let k = (32_768 + (sr >> 1)).clamp(8_192, 49_152) as u64; // 0.25x .. 1.5x
+                (((u64::from(self.size_samples) * k) >> 15) as u32).max(1)
+            },
             gl: (amp * wl) >> 15,
             gr: (amp * wr) >> 15,
             pan: pan as u16,
             lk: if ratio.abs() > 80_000 { ((51_400i64 * 65_536) / i64::from(ratio.abs())).clamp(3_000, 32_767) as i32 } else { 0 },
             f1: 0,
             f2: 0,
+            shp: {
+                let r = (self.rng.bipolar_q15().clamp(-32_767, 32_767) * i32::from(pe[p::SHAPE_RND])) >> 15;
+                (self.shape + r).clamp(0, 32_767)
+            },
         };
     }
 
     /// Riempie `out` con frame stereo Q23 (blocchi da 128 nel BSP).
     pub fn render(&mut self, out: &mut [[i32; 2]]) {
+        // riposo: niente note, grani, batteria ne' voce e coda degli effetti spenta da un po':
+        // si salta tutto (a vuoto la catena di effetti costava come ~40% di una nota)
+        let idle = self.drums.active_mask() == 0
+            && !self.speech.cfg().on
+            && !self.voices.iter().any(|v| v.active)
+            && !self.grains.iter().any(|g| g.active);
+        if idle && self.quiet >= 64 && self.last_peak == 0 {
+            for f in out.iter_mut() {
+                *f = [0, 0];
+            }
+            let speed = self.params.lfo_speed;
+            let shape = self.params.lfo_shape;
+            let fade_ms = (i32::from(self.pe[p::LFO_FADE]) * 8_000) >> 15;
+            let sync = if self.params.lfo_sync { Some(self.beat) } else { None };
+            self.lfos.step(out.len() as u32, &speed, &shape, 0, &mut self.rng, sync, fade_ms as u32);
+            self.effective_params();
+            return;
+        }
         let frames = out.len() as u32;
         let speed = self.params.lfo_speed;
         let shape = self.params.lfo_shape;
-        self.lfos.step(frames, &speed, &shape, self.last_peak, &mut self.rng);
+        let fade_ms = (i32::from(self.pe[p::LFO_FADE]) * 8_000) >> 15;
+        let sync = if self.params.lfo_sync { Some(self.beat) } else { None };
+        self.lfos.step(frames, &speed, &shape, self.last_peak, &mut self.rng, sync, fade_ms as u32);
         self.effective_params();
         self.perf_step(frames);
         self.derive();
@@ -630,7 +852,28 @@ impl<const GRAINS: usize, const VOICES: usize> GranularEngine<GRAINS, VOICES> {
         const M: i32 = (SOURCE_LEN as i32) << 16;
 
         let sub_g = (i32::from(self.pe[p::SUB]) * 16_000) >> 15;
+        // glide: lo scostamento in cent decade verso la nota
+        let gl = i32::from(self.pe[p::GLIDE]);
+        for v in self.voices.iter_mut() {
+            if v.active && v.bend != 0 {
+                if gl < 256 {
+                    v.bend = 0;
+                } else {
+                    let sh = 6 - ((gl * 5) >> 15); // 6..1 : blocchi da 128 campioni
+                    v.bend -= (v.bend >> sh).max(-1).min(1).max(v.bend >> sh);
+                    if v.bend.abs() < 3 {
+                        v.bend = 0;
+                    }
+                }
+                v.ratio = pitch_ratio_q16(v.note, v.bend);
+            }
+        }
+        let bl = if self.shed >= 2 { 32_767 } else { self.blend_q15 };
+        let shed = self.shed;
+        let vlimit = [VOICES, VOICES, 4, 2][usize::from(shed)];
+        let (reg_s, reg_len) = (self.reg_s, self.reg_len);
         for frame in out.iter_mut() {
+            let mut dry = 0i32;
             let mut sub_acc = 0i32;
             for vi in 0..VOICES {
                 if !self.voices[vi].active {
@@ -665,6 +908,21 @@ impl<const GRAINS: usize, const VOICES: usize> GranularEngine<GRAINS, VOICES> {
                     if v.osc >= PERIOD_Q16 {
                         v.osc -= PERIOD_Q16;
                     }
+                    if bl < 32_700 {
+                        // campione diretto, in loop sull'intervallo scelto
+                        v.sph = v.sph.wrapping_add(v.ratio);
+                        let end = (reg_s + reg_len) << 16;
+                        if v.sph < (reg_s << 16) || v.sph >= end {
+                            v.sph = (reg_s << 16) + (v.sph.wrapping_sub(reg_s << 16)) % (reg_len << 16);
+                        }
+                        let i0 = (v.sph >> 16) as usize % SOURCE_LEN;
+                        let i1 = if i0 + 1 == SOURCE_LEN { 0 } else { i0 + 1 };
+                        let fr = (v.sph & 0xFFFF) as i32;
+                        let (y0, y1) = (self.src[i0] as i32, self.src[i1] as i32);
+                        let sm = y0 + (((y1 - y0) * (fr >> 1)) >> 15);
+                        let a = (((v.level as i32 * v.vel) >> 15) * self.level_q15) >> 15;
+                        dry += (sm * ((a * 22_000) >> 15)) >> 7;
+                    }
                     if sub_g > 0 {
                         v.sub = v.sub.wrapping_add(v.sub_inc);
                         let a = (((v.level as i32 * v.vel) >> 15) * self.level_q15) >> 15;
@@ -672,7 +930,9 @@ impl<const GRAINS: usize, const VOICES: usize> GranularEngine<GRAINS, VOICES> {
                     }
                 }
                 if self.voices[vi].timer < ONE_Q16 {
-                    self.spawn(vi);
+                    if vi < vlimit {
+                        self.spawn(vi);
+                    }
                     let mut iv = self.interval_q16;
                     if self.jitter > 0 {
                         let r = self.rng.bipolar_q15();
@@ -697,7 +957,7 @@ impl<const GRAINS: usize, const VOICES: usize> GranularEngine<GRAINS, VOICES> {
                 let i2 = if i1 + 1 == SOURCE_LEN { 0 } else { i1 + 1 };
                 let (y0, y1) = (self.src[i0] as i32, self.src[i1] as i32);
                 let mut s;
-                if g.inc.abs() < 58_000 {
+                if shed == 0 && g.inc.abs() < 58_000 {
                     // lettura lenta (grano ripetuto o trasposto in basso): Hermite a 4 punti (Catmull-Rom)
                     let (ym, y2) = (self.src[im] as i32, self.src[i2] as i32);
                     let c1 = (y1 - ym) >> 1;
@@ -719,7 +979,7 @@ impl<const GRAINS: usize, const VOICES: usize> GranularEngine<GRAINS, VOICES> {
                 let w = (4 * t * (32_768 - t)) >> 15;
                 let w2 = (w * w) >> 15;
                 let sq = (16 * t.min(32_768 - t)).min(32_768);
-                let w3 = w2 + (((sq - w2) * self.shape) >> 15);
+                let w3 = w2 + (((sq - w2) * g.shp) >> 15);
                 let sw = (s * w3) >> 15;
                 l += (sw * g.gl) >> 7;
                 r += (sw * g.gr) >> 7;
@@ -736,6 +996,13 @@ impl<const GRAINS: usize, const VOICES: usize> GranularEngine<GRAINS, VOICES> {
                     g.active = false;
                 }
             }
+            if bl < 32_700 {
+                let gm = bl;
+                let gd = 32_767 - bl;
+                let mix = |x: i32, d: i32| (((i64::from(x) * i64::from(gm)) >> 15) + ((i64::from(d) * i64::from(gd)) >> 15)).clamp(-(1 << 30), 1 << 30) as i32;
+                l = mix(l, dry);
+                r = mix(r, dry);
+            }
             frame[0] = l + sub_acc;
             frame[1] = r + sub_acc;
         }
@@ -751,8 +1018,10 @@ impl<const GRAINS: usize, const VOICES: usize> GranularEngine<GRAINS, VOICES> {
         if vox != self.vox_src {
             self.vox_src = vox;
             if !vox {
-                let k = self.kind;
-                self.load_source(k);
+                if !self.drum_src {
+                    let k = self.kind;
+                    self.load_source(k);
+                }
             } else {
                 self.rec = 0;
                 self.rec_hold = 0;
@@ -788,8 +1057,8 @@ impl<const GRAINS: usize, const VOICES: usize> GranularEngine<GRAINS, VOICES> {
         if duck > 200 {
             let g = 32_767 - duck.min(32_000);
             for f in out.iter_mut() {
-                f[0] = ((f[0] >> 8) * g >> 7) as i32;
-                f[1] = ((f[1] >> 8) * g >> 7) as i32;
+                f[0] = ((i64::from(f[0]) * i64::from(g)) >> 15) as i32;
+                f[1] = ((i64::from(f[1]) * i64::from(g)) >> 15) as i32;
             }
         }
 
@@ -825,10 +1094,40 @@ impl<const GRAINS: usize, const VOICES: usize> GranularEngine<GRAINS, VOICES> {
             perf: self.perf,
             beat: self.beat,
         };
-        let reverb_on = self.reverb_on;
+        let reverb_on = self.reverb_on && self.shed < 3;
         for chunk in out.chunks_mut(128) {
             let n = chunk.len();
             self.drums.render(&mut self.dbuf[..n]);
+            if dcfg.route != 0 && !vox {
+                if !self.drum_src {
+                    self.drum_src = true;
+                    self.rec = 0;
+                    self.rec_hold = 0;
+                }
+                // la batteria scrive il buffer che i grani leggono (a soglia, come la voce)
+                for j in 0..n {
+                    let x = (self.dbuf[j][0] + self.dbuf[j][1]) >> 1;
+                    if x.abs() > 600 {
+                        self.rec_hold = 7_000;
+                    }
+                    if self.rec_hold > 0 {
+                        self.rec_hold -= 1;
+                        self.src[self.rec] = x.clamp(-32_000, 32_000) as i16;
+                        self.rec = if self.rec + 1 == SOURCE_LEN { 0 } else { self.rec + 1 };
+                    }
+                }
+                if dcfg.route == 1 {
+                    for f in self.dbuf[..n].iter_mut() {
+                        *f = [0, 0];
+                    }
+                }
+            } else if self.drum_src {
+                self.drum_src = false;
+                if !vox {
+                    let k = self.kind;
+                    self.load_source(k);
+                }
+            }
             self.fx.process(chunk, &self.dbuf[..n], &fxs, reverb_on);
         }
         let mut peak = 0;
@@ -836,5 +1135,10 @@ impl<const GRAINS: usize, const VOICES: usize> GranularEngine<GRAINS, VOICES> {
             peak = peak.max(f[0].abs().max(f[1].abs()));
         }
         self.last_peak = (peak >> 8).min(32_767);
+        if idle && self.last_peak == 0 {
+            self.quiet = self.quiet.saturating_add(1);
+        } else {
+            self.quiet = 0;
+        }
     }
 }

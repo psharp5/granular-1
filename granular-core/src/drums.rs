@@ -33,11 +33,15 @@ pub struct DrumCfg {
     pub duck: u16,
     /// Invio al riverbero 0..=32767.
     pub rev: u16,
+    /// 0 = analogico generico, 1 = stile 808, 2 = glitch (click, ping sinusoidali, impulsi di rumore).
+    pub sound: u8,
+    /// 0 = solo uscita diretta, 1 = solo nel granulare, 2 = entrambi.
+    pub route: u8,
 }
 
 impl DrumCfg {
     pub const fn new() -> Self {
-        DrumCfg { level: 24_000, tune: 16_384, decay: 16_384, mix: [30_000, 26_000, 24_000, 20_000, 18_000, 18_000], drive: 6_000, duck: 0, rev: 8_000 }
+        DrumCfg { level: 24_000, tune: 16_384, decay: 16_384, mix: [30_000, 26_000, 24_000, 20_000, 18_000, 18_000], drive: 6_000, duck: 0, rev: 8_000, sound: 0, route: 0 }
     }
 }
 
@@ -176,12 +180,125 @@ impl Drums {
         let vel_q = (i32::from(vel.clamp(1, 127)) * 32_767) / 127;
         let tune = ratio(self.cfg.tune, 4_096); // Q16
         let dec = ratio(self.cfg.decay, 4_096); // Q16
-        let hz = |h: i32| -> u32 { ((i64::from(h) * i64::from(tune) >> 16) as u64 * u64::from(HZ_Q32)) as u32 };
+        let hz = |h: i32| -> u32 { ((i64::from(h.max(1)) * i64::from(tune) >> 16) as u64 * u64::from(HZ_Q32)) as u32 };
         let tau = |t: i32| -> i32 { ((i64::from(t) * i64::from(dec)) >> 16) as i32 };
         let mut s = V::OFF;
         s.on = true;
         s.vel = vel_q;
+        let k808 = self.cfg.sound == 1;
+        let rn = self.noise(); // +-16383: piccola casualita' per il glitch
         match voice {
+            KICK if self.cfg.sound == 2 => {
+                // impulso grave brevissimo, quasi un "thud" digitale
+                s.inc = hz(58);
+                s.pe = 65_536;
+                s.pdec = decay_q16(120);
+                s.amp = ONE24;
+                s.adec = decay_q16(tau(2_600));
+                s.ng = ONE24 / 5;
+                s.ndec = decay_q16(12);
+            }
+            SNARE if self.cfg.sound == 2 => {
+                // tick di rumore filtrato, secco
+                s.amp2 = ONE24;
+                s.adec2 = decay_q16(tau(700));
+                s.f = 11_000;
+                s.q = 9_000;
+                s.ng = ONE24 / 2;
+                s.ndec = decay_q16(14);
+            }
+            CLAP if self.cfg.sound == 2 => {
+                // click: pochi campioni di rumore
+                s.amp = 0;
+                s.amp2 = ONE24;
+                s.adec2 = decay_q16(tau(160));
+                s.f = 13_000;
+                s.q = 9_500;
+                s.ng = ONE24;
+                s.ndec = decay_q16(tau(40));
+            }
+            CHAT if self.cfg.sound == 2 => {
+                // ping sinusoidale acuto, cortissimo
+                s.inc = hz(5_200 + rn / 8);
+                s.amp = ONE24 * 7 / 10;
+                s.adec = decay_q16(tau(420));
+            }
+            OHAT if self.cfg.sound == 2 => {
+                // ping medio con piccola caduta
+                s.inc = hz(2_400 + rn / 4);
+                s.pe = 6_000;
+                s.pdec = decay_q16(700);
+                s.amp = ONE24 * 8 / 10;
+                s.adec = decay_q16(tau(2_800));
+            }
+            PERC if self.cfg.sound == 2 => {
+                // zap digitale FM a intonazione casuale
+                s.inc = hz(900 + rn / 6 + 2_048);
+                s.inc2 = ((u64::from(s.inc) * 5) >> 1) as u32;
+                s.pe = 12_000;
+                s.pdec = decay_q16(500);
+                s.amp = ONE24 * 8 / 10;
+                s.adec = decay_q16(tau(1_100));
+                s.amp2 = ONE24 / 2;
+                s.adec2 = decay_q16(tau(400));
+            }
+            KICK if k808 => {
+                // 808: sinusoide lunga a ~50 Hz, breve caduta di pitch, quasi nessun click
+                s.inc = hz(50);
+                s.pe = 2 * 65_536;
+                s.pdec = decay_q16(380);
+                s.amp = ONE24;
+                s.adec = decay_q16(tau(17_500));
+                s.ng = ONE24 / 12;
+                s.ndec = decay_q16(40);
+            }
+            SNARE if k808 => {
+                // 808: due toni (~180/330 Hz) brevi e rumore filtrato piu' lungo
+                s.inc = hz(180);
+                s.inc2 = hz(330);
+                s.pe = 9_000;
+                s.pdec = decay_q16(180);
+                s.amp = ONE24 * 5 / 10;
+                s.adec = decay_q16(tau(1_900));
+                s.amp2 = ONE24;
+                s.adec2 = decay_q16(tau(6_800));
+                s.f = 8_400;
+                s.q = 8_000;
+                s.ng = ONE24 / 6;
+                s.ndec = decay_q16(60);
+            }
+            CLAP if k808 => {
+                s.amp = ONE24;
+                s.adec = decay_q16(tau(300));
+                s.amp2 = ONE24;
+                s.f = 2_600;
+                s.q = 7_000;
+                s.tail = decay_q16(tau(4_800));
+            }
+            CHAT | OHAT if k808 => {
+                // 808: sei onde quadre metalliche (qui quattro) sopra i 5 kHz
+                let ratios: [i32; 4] = [205, 297, 331, 395];
+                for k in 0..4 {
+                    s.hinc[k] = hz(ratios[k] * 4);
+                }
+                s.amp = ONE24;
+                s.adec = if voice == CHAT { decay_q16(tau(1_300)) } else { decay_q16(tau(9_000)) };
+                s.f = 12_000;
+                s.q = 9_800;
+                s.ng = ONE24 / 5;
+                s.ndec = s.adec;
+            }
+            PERC if k808 => {
+                // 808: tom/conga intonato con caduta di pitch
+                s.inc = hz(135);
+                s.inc2 = 0;
+                s.pe = 28_000;
+                s.pdec = decay_q16(1_800);
+                s.amp = ONE24;
+                s.adec = decay_q16(tau(8_000));
+                s.amp2 = 0;
+                s.adec2 = decay_q16(10);
+            }
             KICK => {
                 s.inc = hz(47);
                 s.pe = 3 * 65_536; // parte a ~4x la frequenza finale

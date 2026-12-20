@@ -27,7 +27,7 @@ mod app {
     use crate::{
         scope::{H, Scope, STRIP, View, W},
         timing::{PanelReport, PanelTiming, TimingFooter},
-        ui::{Bank, DrumView, Engine, GenView, Glue, KEYS, PAGE_LAUNCH, PAGE_TEXT, PAGE_TITLES, REVERB, Slot, Ui, DRUM_KITS},
+        ui::{Bank, DrumView, Engine, GenView, Glue, FACTORY, KEYS, PAGE_GRAIN2, PAGE_LAUNCH, PAGE_SAMPLE, PAGE_TEXT, PAGE_TITLES, REVERB, Slot, Ui, DRUM_KITS},
     };
     use fm1_audio::{MasterLevel, Output as AudioOutput, Stats};
     use fm1_controls::TapHold;
@@ -38,6 +38,7 @@ mod app {
             Board,
             display::{DisplayPort, SIZE, SpiClock},
             enter_download_mode,
+            power::{Power, WatchdogTimeout},
             panel::{
                 Button, Encoder, Event, Leds, PianoKey, PlayLedState, Scan, Switch, TouchControls,
             },
@@ -49,7 +50,7 @@ mod app {
     use granular_core::fx::pf;
     use granular_core::speech::{SpeechView, TEXT_LEN};
     use static_cell::StaticCell;
-    use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
+    use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering::Relaxed};
     #[cfg(feature = "hub")]
     use fm1_rticx::time::{DeadlineClock, DeadlineDuration};
     #[cfg(feature = "hub")]
@@ -97,6 +98,16 @@ mod app {
 
     /// 0 = normale, 1 = aggiornamento USB in corso (audio fermo), 2 = aggiornamento fallito.
     static UPDATE: AtomicU8 = AtomicU8::new(0);
+    /// Impostato da Audio quando il DMA e' stato rilasciato (prima di installare).
+    static AUDIO_OFF: AtomicU8 = AtomicU8::new(0);
+    /// Il task di disegno e' nel ciclo principale (il watchdog lo controlla solo da quel momento).
+    static DRAW_RUN: AtomicBool = AtomicBool::new(false);
+    /// Contatore incrementato a ogni giro del disegno: il watchdog si nutre solo se avanza.
+    static HEARTBEAT: AtomicU32 = AtomicU32::new(0);
+    /// Causa dell'ultimo reset: 0 accensione, 1 watchdog, 2 software/panic.
+    static RESET_KIND: AtomicU8 = AtomicU8::new(0);
+    /// Passo corrente della batteria (bit 7 = batteria in marcia), per il LED START.
+    static BEAT: AtomicU8 = AtomicU8::new(0);
 
     #[derive(Clone, Copy, Debug)]
     pub struct State {
@@ -190,7 +201,13 @@ mod app {
                         Button::Glo => self.ui.button_glo(),
                         Button::Save => self.ui.save(bank),
                         Button::Arp => self.ui.button_arp(scan.is_down(Button::Edit)),
-                        Button::Play => self.ui.button_drums(scan.is_down(Button::Edit)),
+                        Button::Play => {
+                            if scan.is_down(Button::Edit) {
+                                self.ui.button_run_pages();
+                            } else {
+                                self.ui.button_start();
+                            }
+                        }
                         Button::Rec => self.ui.button_voice(scan.is_down(Button::Edit)),
                         _ => {}
                     },
@@ -217,6 +234,32 @@ mod app {
         }
     }
 
+    /// Quello che serve al Panel per accendere le spie dei pulsanti.
+    #[derive(Clone, Copy)]
+    struct LampView {
+        page: u8,
+        gen_on: bool,
+        arm_gen: bool,
+        v_on: bool,
+        arm_voice: bool,
+        user_slot: bool,
+        octave: i8,
+    }
+
+    impl LampView {
+        fn of(ui: &Ui) -> Self {
+            LampView {
+                page: ui.page,
+                gen_on: ui.live.gen_on,
+                arm_gen: ui.live.arm_gen,
+                v_on: ui.live.v_on,
+                arm_voice: ui.live.arm_voice,
+                user_slot: ui.preset >= FACTORY,
+                octave: ui.live.octave,
+            }
+        }
+    }
+
     #[shared]
     struct Shared {
         state: State,
@@ -234,6 +277,11 @@ mod app {
         static STRIP_BUF: StaticCell<[u8; W * STRIP * 2]> = StaticCell::new();
         #[allow(unused_mut)]
         let mut board = Board::take().expect("CPU0 board");
+        // watchdog: se audio o disegno si fermano per piu' di 4 s il chip si riavvia da solo
+        let mut power = board.take_power().expect("P33 bridge");
+        let cause = power.reset_cause();
+        RESET_KIND.store(if cause.watchdog() == Some(true) { 1 } else if cause.software() == Some(true) { 2 } else { 0 }, Relaxed);
+        let wd_armed = power.arm_watchdog(WatchdogTimeout::Sec4).is_ok();
         let (hub_usb, hub_flash) = hub_start(&board);
         let controls = board.panel.into_touch_controls();
         let audio_output = AudioOutput::start(board.audio).expect("audio clock");
@@ -257,7 +305,7 @@ mod app {
                 audio_stats: Stats::default(),
                 tel: Telemetry::new(),
                 modifiers: (false, false),
-                bank: BANK.init_with(Bank::new),
+                bank: Bank::init_in_place(BANK.uninit()),
             },
             TaskInits {
                 panel: Panel {
@@ -274,6 +322,12 @@ mod app {
                     output: Some(audio_output),
                     engine,
                     glue: Glue::default(),
+                    shed: 0,
+                    calm: 0,
+                    power: power.into(),
+                    wd_armed,
+                    wd_div: 0,
+                    wd_beat: 0,
                 },
                 draw: Draw {
                     port: Some(board.display.into()),
@@ -317,7 +371,7 @@ mod app {
             let (scan, touch) = self.controls.scan(&self.leds)?;
             let mut both = self.both;
             let pressure = touch.pressure_changes().last().map(|(_, p)| p);
-            let (held, play, arp) = self.shared().state.lock(|state| {
+            let (held, running, lamps) = self.shared().state.lock(|state| {
                 self.shared().bank.lock(|bank| {
                     state.update(
                         &scan,
@@ -327,7 +381,7 @@ mod app {
                         &mut both,
                     );
                 });
-                (state.held, state.ui.live.play, state.ui.live.arp_mode != 0)
+                (state.held, state.ui.running(), LampView::of(&state.ui))
             });
             self.both = both;
             self.shared()
@@ -339,12 +393,28 @@ mod app {
                 }
                 self.lit = held;
             }
-            self.leds.set_play(if play {
-                PlayLedState::Green
-            } else if arp {
-                PlayLedState::Red
+            // spie degli altri pulsanti: pagina attiva, funzioni armate o in marcia (lampeggio lento = armato)
+            let slow = (ticks() / (Timers::TICK_HZ / 2).max(1)) & 1 == 0;
+            let (edit, seq) = (scan.is_down(Button::Edit), scan.is_down(Button::Seq));
+            self.leds.set(Button::Home, lamps.page == 0);
+            self.leds.set(Button::Sel, lamps.page == 1 || lamps.page == PAGE_GRAIN2 || lamps.page == PAGE_SAMPLE);
+            self.leds.set(Button::Fx, matches!(lamps.page, 2 | 3 | 4 | 15 | 16));
+            self.leds.set(Button::Env, lamps.page == 5);
+            self.leds.set(Button::Lfo, (6..9).contains(&lamps.page));
+            self.leds.set(Button::Glo, lamps.page == 9 || (lamps.page == PAGE_LAUNCH && slow));
+            self.leds.set(Button::Arp, lamps.gen_on || (lamps.arm_gen && slow) || (10..13).contains(&lamps.page));
+            self.leds.set(Button::Rec, lamps.v_on || (lamps.arm_voice && slow) || lamps.page == 13 || lamps.page == 14);
+            self.leds.set(Button::Edit, edit);
+            self.leds.set(Button::Seq, seq);
+            self.leds.set(Button::Save, lamps.user_slot);
+            self.leds.set(Button::OctaveDown, lamps.octave < 0);
+            self.leds.set(Button::OctaveUp, lamps.octave > 0);
+            // START/STOP: verde = in marcia (lampeggia arancio sul quarto), rosso = fermo
+            let beat = BEAT.load(Relaxed);
+            self.leds.set_play(if running {
+                if beat & 0x80 != 0 && (beat & 0x0F) % 4 == 0 { PlayLedState::Both } else { PlayLedState::Green }
             } else {
-                PlayLedState::Off
+                PlayLedState::Red
             });
             let octaves = scan.is_down(Button::OctaveDown) && scan.is_down(Button::OctaveUp);
             if self.octave_hold.update_level(octaves, ticks()) {
@@ -359,16 +429,40 @@ mod app {
         output: Option<AudioOutput>,
         engine: &'static mut Engine,
         glue: Glue,
+        /// Livello di riduzione del carico (0..3) e contatore di calma.
+        shed: u8,
+        calm: u16,
+        power: Cpu0<Power>,
+        wd_armed: bool,
+        wd_div: u16,
+        wd_beat: u32,
     }
     impl RticTask for Audio {
         fn exec(&mut self) {
             if UPDATE.load(Relaxed) != 0 {
+                if self.wd_armed {
+                    // l'installazione dura piu' del timeout: il watchdog va spento prima
+                    let _ = self.power.disarm_watchdog();
+                    self.wd_armed = false;
+                }
                 // Aggiornamento USB: libera ALNK0 (il drop ferma il DMA) e smetti di renderizzare.
                 self.output = None;
+                AUDIO_OFF.store(1, Relaxed);
                 return;
             }
             if self.output.is_none() {
                 return;
+            }
+            if self.wd_armed {
+                self.wd_div += 1;
+                if self.wd_div >= 100 {
+                    self.wd_div = 0;
+                    let beat = HEARTBEAT.load(Relaxed);
+                    if beat != self.wd_beat || !DRAW_RUN.load(Relaxed) {
+                        self.wd_beat = beat;
+                        let _ = self.power.feed_watchdog();
+                    }
+                }
             }
             let started = cycles();
             let (held, velocity, live, pressure, master) = self
@@ -384,6 +478,19 @@ mod app {
                     self.engine.render(block);
                 });
             let refill_ended = cycles();
+            // protezione dal sovraccarico: budget del blocco ~69600 cicli (2,9 ms a 24 cicli/us)
+            let used = refill_ended.wrapping_sub(started);
+            if used > 34_000 {
+                self.shed = (self.shed + 1).min(3);
+                self.calm = 0;
+            } else if used < 22_000 && self.shed > 0 {
+                self.calm += 1;
+                if self.calm > 300 {
+                    self.shed -= 1;
+                    self.calm = 0;
+                }
+            }
+            self.engine.set_shed(self.shed);
             self.shared()
                 .audio_stats
                 .lock(|stats| stats.record_with_refill(started, refill_ended, result));
@@ -391,6 +498,7 @@ mod app {
             let gv = self.glue.gen_view(&live);
             let sv = engine.speech_view();
             let dv = self.glue.drum_view(&live, engine.drum_active());
+            BEAT.store(dv.step | if dv.on { 0x80 } else { 0 }, Relaxed);
             self.shared().tel.lock(|t| {
                 t.n = engine.dots(&mut t.dots) as u8;
                 t.peak = engine.peak();
@@ -438,7 +546,14 @@ mod app {
                 if service.service(&mut usb, received) {
                     // Ferma l'audio e lascia al disegno il tempo di mostrare il messaggio.
                     UPDATE.store(1, Relaxed);
-                    Clock::delay(400.millis()).await;
+                    // attendi la conferma che ALNK0/DMA sia fermo (max 2 s), poi lascia finire il disegno
+                    for _ in 0..200 {
+                        if AUDIO_OFF.load(Relaxed) != 0 {
+                            break;
+                        }
+                        Clock::delay(10.millis()).await;
+                    }
+                    Clock::delay(500.millis()).await;
                     // SAFETY: l'host collegato ha chiesto l'installazione; audio fermo (ALNK0 rilasciato),
                     // CPU0 e' l'unico core, nessun altro uso di flash o DMA XIP, area di staging libera
                     // come richiede il layout fm1-storage.x.
@@ -481,17 +596,21 @@ mod app {
             screen.text(7, 8, b"BY P#", palette::AMBER);
             screen.text(6, 10, b"GPL-3.0", palette::MUTED);
             screen.text(1, 12, b"BASED ON FM1 RUST", palette::MUTED);
+            match RESET_KIND.load(Relaxed) {
+                1 => screen.text(3, 14, b"AFTER WATCHDOG RESET", palette::RED),
+                2 => screen.text(3, 14, b"AFTER SOFT RESET", palette::AMBER),
+                _ => {}
+            }
             if screen.paint(&mut display).is_err() {
                 return;
             }
             Clock::delay(2500.millis()).await;
-            if display.fill_rect(0, 0, SIZE, SIZE, 0).is_err() {
-                return;
-            }
+            let _ = display.fill_rect(0, 0, SIZE, SIZE, 0);
             for r in 0..15 {
                 screen.text(0, r, b"                    ", palette::WHITE);
             }
             screen.invalidate();
+            DRAW_RUN.store(true, Relaxed);
             let mut frame = 0u16;
             let mut was_text = false;
             let mut saves = 0u8;
@@ -499,6 +618,7 @@ mod app {
             let mut late_seen = 0u32;
             let mut late_frames = 0u8;
             loop {
+                HEARTBEAT.fetch_add(1, Relaxed);
                 let upd = UPDATE.load(Relaxed);
                 if upd != 0 {
                     screen.text(0, 0, b"                    ", palette::WHITE);
@@ -550,7 +670,11 @@ mod app {
                     screen.text(12, 14, if late_frames > 0 { b"LATE" } else { b"    " }, palette::RED);
                 }
                 if screen.paint(&mut display).is_err() {
-                    return;
+                    // errore SPI: il driver resta bloccato finche' non lo si riavvia
+                    let _ = display.recover(SpiClock::Div1);
+                    screen.invalidate();
+                    Clock::delay(30.millis()).await;
+                    continue;
                 }
                 // forma d'onda + grani
                 self.scope.set_source(state.ui.live.kind);
@@ -566,20 +690,26 @@ mod app {
                     speech: tel.speech,
                     drum: tel.drum,
                     voices: u8::from(tel.n > 0),
+                    running: state.ui.running(),
                 };
                 self.scope.tick(&view);
                 let rows = H / STRIP;
+                let mut failed = false;
                 for row in 0..rows {
                     self.scope.strip(row, &view, self.strip);
                     if display
                         .write_rect_buffered(0, 16 + (row * STRIP) as u16, W as u16, STRIP as u16, self.strip)
                         .is_err()
                     {
-                        return;
+                        failed = true;
+                        break;
                     }
                 }
-                if display.flush().is_err() {
-                    return;
+                if failed || display.flush().is_err() {
+                    let _ = display.recover(SpiClock::Div1);
+                    screen.invalidate();
+                    Clock::delay(30.millis()).await;
+                    continue;
                 }
                 Clock::delay(10.millis()).await;
             }
@@ -642,7 +772,7 @@ mod app {
                 screen.text(0, 8, l8, if perf != 0 { palette::AMBER } else { palette::MUTED });
             } else {
                 put(&mut l7, 0, if ui.live.drum_on { b"DRUM ON " } else { b"DRUM OFF" });
-                put(&mut l7, 9, DRUM_KITS[usize::from(ui.live.drum_kit % 8)].as_bytes());
+                put(&mut l7, 9, DRUM_KITS[usize::from(ui.live.drum_kit) % DRUM_KITS.len()].as_bytes());
                 screen.text(0, 7, l7, if ui.live.drum_on { palette::GREEN } else { palette::MUTED });
                 screen.number(17, 7, 2, u32::from(tel.drum.step) + 1, if ui.live.drum_on { palette::WHITE } else { palette::MUTED });
                 let letters = *b"K S C H O P";
@@ -721,7 +851,8 @@ mod app {
 #[cfg(target_os = "none")]
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
-    fm1_rticx::bsp::enter_download_mode()
+    // riavvia il firmware invece di restare bloccati in download mode
+    fm1_rticx::bsp::reset_now()
 }
 
 #[cfg(not(target_os = "none"))]

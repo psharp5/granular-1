@@ -1,76 +1,89 @@
 GRANULAR-1 - synth granulare polifonico per M-VAVE FM-1
-Autore: P#. Licenza: GPL-3.0. Basato su fm1-rust (MIT).
+Autore: P#. Licenza: GPL-3.0. Basato su fm1-rust (MIT). Ispirato a Endorphin.es Evil Pet.
 
 FILE
-GRANULAR-1.fwsc       versione completa: 12 grani, 8 voci, riverbero.
-GRANULAR-1-lite.fwsc  6 grani, 4 voci, senza riverbero. Usala se LATE compare spesso.
+GRANULAR-1.fwsc               versione completa: 12 grani, 8 voci, riverbero.
+GRANULAR-1-lite.fwsc          6 grani, 4 voci, senza riverbero (piu' leggera).
+GRANULAR-1-FM-1_00000005.fwsc versione per il Firmware Hub (identica alla completa, con il loader di aggiornamento).
 
 INSTALLAZIONE
 Fai prima un backup del firmware attuale in M-Flasher. Tieni premuto REC all'accensione (modalita' download),
 poi carica il .fwsc. Per tornare al download tieni premuti entrambi i tasti ottava per 2 secondi.
 All'accensione compare per 2,5 s una schermata con nome e crediti.
 
+ALL'ACCENSIONE
+Preset BASIC (suono semplice, nessun effetto). PLAY avvia la batteria glitch (kit CLICK A); la voce e' spenta.
+
 PULSANTI
 HOME   pagina GRAIN (tenuto: tempi)   SEL  opzioni   FX  cicla FILTER > SATURATE > REVERB > DELAY > MOD FX
 ENV    ADSR                           LFO  3 LFO (ripremi per ciclare)
 GLO    GLOBAL <-> LAUNCH              EDIT (tenuto) = secondo livello delle manopole
 SEQ (tenuto) + manopola = assegna l'LFO scelto a quel parametro
-PLAY   apre DRUM A (ripremi per DRUM B; EDIT+PLAY = batteria on/off)
-ARP    apre RHYTHM A (EDIT+ARP = generatore on/off; ripremi per B, C)
-REC    apre VOICE poi TEXT (EDIT+REC = voce on/off)
+PLAY   START / STOP di tutto cio' che e' abilitato. LED: ROSSO = fermo, VERDE = in marcia (arancio sul quarto).
+       EDIT+PLAY cicla le pagine RUN > DRUM A > DRUM B.
+ARP    apre RHYTHM A (ripremi per B, C). EDIT+ARP = abilita/disabilita il ritmo generativo allo START
+REC    apre VOICE poi TEXT. EDIT+REC = abilita/disabilita la voce parlante allo START
 HOME + EDIT = voce manuale          SAVE = slot USER 1-4 (RAM, si perdono allo spegnimento)
+LED (dove il pulsante ha il LED): HOME/SEL/FX/ENV/LFO/GLO = pagina attiva; ARP e REC = attivi (lampeggio lento = abilitati,
+in attesa di START); EDIT e SEQ = premuti; SAVE = preset utente; OTTAVA +/- = ottava diversa da 0.
 
-GRAIN, SEL, ENV, LFO
-Motore a grani con size, grains, position, pitch, cloud, spread, detune, shape, diffuse.
-SEL ha SUB: sinusoide un'ottava sotto. Interpolazione Hermite per le letture lente, lineare per quelle
-normali o veloci, piu' filtro anti-alias per grano sui pitch alti.
+PAGINA RUN (EDIT+PLAY)
+DRUMS / RHYTHM / VOICE (SKIP o START), SOUND (ANALOG / 808 / GLITCH), KIT, TEMPO, LEVEL;
+con EDIT: TO GRAIN (la batteria nei grani: DIRECT / GRAINS / BOTH).
+
+PARAMETRI GRANULARI
+GRAIN: size, grains, position, pitch, cloud, spread, detune, shape. SEL: reverse, diffuse, volume, GRAIN MODE, PITCH RANGE,
+SCALE, TOUCH, SUB.
+GRAIN 2: TIMING (sinistra = rari, centro = LUSH, destra = griglia sul tempo), JITTER, SPEED (1/4x-4x), DIRECT (direzione di
+  lettura: ->.->, <-.<-, ><.><, RANDOM, FIXED...); con EDIT: BLEND (campione diretto <-> grani), SIZE RND, SHAPE RND, FREEZE.
+SAMPLE: SMP START / SMP END, POS RATE / POS DEPTH (position casuale); con EDIT: GLIDE e VOICES (POLY / MONO / LEGATO).
+LFO (3): 19 forme, SYNC sul tempo, FADE, RETRIG. Ogni parametro e' assegnabile agli LFO (SEQ + manopola).
+ENV: ADSR, ENV MOD (la cutoff segue l'inviluppo).
+Sorgenti: MORPH, ODD, FORMANT. Letture lente con interpolazione Hermite; filtro anti-alias per grano sui pitch alti.
 
 FX
-FILTER e SATURATE (5 tipi), REVERB (tail, damping, shimmer).
-DELAY: DIV (1/16 ... 1/2T, sincronizzato al TEMPO), FEEDBACK, TONE, MIX; con EDIT: WIDTH (ping-pong), WOW.
-MOD FX: TYPE (PHASER, TREMOLO, AUTOPAN, RINGMOD, WOBBLE), RATE, DEPTH, MIX.
+FILTER (MULTI, LOWPASS, HIPASS, BANDPASS, COMB), SATURATE (5 tipi), REVERB (PLATE, HALL, ROOM, ARENA, TUNNEL, INFINITE, con
+tail, tone, shimmer), DELAY (DIV sincronizzato al TEMPO, FEEDBACK, TONE, MIX; con EDIT: WIDTH, WOW), MOD FX (PHASER,
+TREMOLO, AUTOPAN, RINGMOD, WOBBLE).
+
+PRESET
+BASIC (default, senza effetti), CLOUD, GLITCH, PAD, BUZZ, SHIMMER, VOWEL, DUST, CRUSH, WOBBLE, CHORD, CLICKS, SWEEP, SHIMDUB
+(shimmer + eco dub) e 4 slot USER.
 
 PAD LAUNCH (GLO due volte)
-Nella pagina LAUNCH i tasti 1-23 sono pad effetto e non suonano note:
-STUT 1/8, 1/16, 1/32, 1/3, TAPE STOP, THROW, LOOP, REV SHORT, REV FREEZE, GATE 1/16, GATE 1/8, CRUSH,
-PHONE, SWEEP, DIVE, SCATTER, OCT UP, OCT DOWN, FIFTH, WOBBLE, ROLL, DRUM CUT, FILL.
-Manopola 1 = MOMENT / LATCH (con LATCH i pad restano accesi).
+I tasti 1-23 sono pad effetto: STUT 1/8, 1/16, 1/32, 1/3, TAPE STOP, THROW, LOOP, REV SHORT, REV FREEZE, GATE 1/16, GATE 1/8,
+CRUSH, PHONE, SWEEP, DIVE, SCATTER, OCT UP, OCT DOWN, FIFTH, WOBBLE, ROLL, DRUM CUT, FILL. Manopola 1 = MOMENT / LATCH.
 
 RITMO GENERATIVO (ARP)
-RHYTHM A: TEMPO (40-240 BPM), PATTERN (EUCLID / PROB / EUC+PROB), STEPS 1-16, HITS;
-  con EDIT: ROTATE, PROB, GATE, SWING.
-RHYTHM B: corsia polimetrica B (steps, hits, rotate, note); con EDIT: STYLE, DIVISION, DIRECTION, RATCHET.
-RHYTHM C: JUMP POS, JUMP FIL, ACCENT, EVOLVE; con EDIT: NOTES, RATCHET PROB.
-Stili: FOUR, TECHNO, BROKEN, POLY, SHUFFLE, BURST, SPARSE, CHAOS.
-GLO con EDIT: NOTES (CYCLE / RANDOM / WALK pentatonico) e EVOLVE (il pattern muta a fine battuta).
-Le note vengono dai tasti tenuti; senza tasti suona C3. L'arpeggiatore e' escluso con il generatore acceso.
+RHYTHM A: TEMPO (40-240 BPM), PATTERN (EUCLID / PROB / EUC+PROB), STEPS, HITS; con EDIT: ROTATE, PROB, GATE, SWING.
+RHYTHM B: corsia polimetrica B; con EDIT: STYLE, DIVISION, DIRECTION, RATCHET. RHYTHM C: JUMP POS, JUMP FIL, ACCENT, EVOLVE.
+Stili: FOUR, TECHNO, BROKEN, POLY, SHUFFLE, BURST, SPARSE, CHAOS. Le note vengono dai tasti tenuti (senza tasti: C3).
 
-BATTERIA (PLAY)
-DRUM A: KIT (HOUSE, TECHNO, DUB, BROKEN, TRAP, BREAK, ELECTRO, MINIMAL), LEVEL, TUNE, DECAY;
-  con EDIT: DENSITY, FILL, REV SEND, DUCK.
-DRUM B: mix di KICK, SNARE, CLAP, CHAT, OHAT, PERC, piu' DRIVE e SWING.
-Batteria sintetizzata: kick con sweep, snare, clap, hat metallici, perc FM. Segue TEMPO e SWING del generatore.
-Sidechain: il kick abbassa i grani.
+BATTERIA GLITCH
+SOUND: GLITCH (default: impulso grave, tick di rumore, click, ping sinusoidali, zap FM), 808 o ANALOG.
+KIT: HOUSE, TECHNO, DUB, BROKEN, TRAP, BREAK, ELECTRO, MINIMAL, 808 DUB, CLICK A (default, radi), CLICK B (fitto), PULSE.
+DRUM A: KIT, LEVEL, TUNE, DECAY; con EDIT: DENSITY, FILL, REV SEND, DUCK. DRUM B: mix delle 6 voci, DRIVE.
+TO GRAIN: con GRAINS o BOTH i grani leggono cio' che la batteria suona (servono note o il generatore per sentirli).
+Sidechain: la cassa abbassa i grani.
 
 VOCE (REC)
-VOICE: scelta voce, SPEED (fino a ~10x piu' lenta), PITCH, LEVEL; con EDIT: LANGUAGE (ITALIANO / ENGLISH),
-  TO GRAIN (NO DIRECT / GRAINS / BOTH: la voce entra nel buffer granulare), TRIGGER, FORMANT.
-Voci: MAN, WOMAN, CHILD, GIANT, ROBOT, WHISPER, ALIEN, CHOIR.
-TRIGGER: LOOP / SYLLABLE / WORD (una sillaba o parola per nota o colpo ritmico).
-TEXT: CURSOR, CHAR, LENGTH, PHRASE; con EDIT: manopola 1 a destra = inserisci, a sinistra = cancella;
-  MIX (GRAINS+VOX / VOX ONLY).
-Sintesi vocale a formanti, max 40 caratteri, niente accenti. La pronuncia inglese usa regole approssimate.
+VOICE: SPEAK (on/off), PHRASE, VOICE, SPEED; con EDIT: LEVEL, PITCH, LANGUAGE (segue la frase), TRIGGER.
+Voci: MAN, WOMAN, CHILD, GIANT, ROBOT, WHISPER, ALIEN, CHOIR. TRIGGER: LOOP / SYLLABLE / WORD (una sillaba o parola per nota).
+TEXT: CURSOR, CHAR, LENGTH, PHRASE; con EDIT: MIX (GRAINS+VOX / VOX ONLY), TO GRAIN, FORMANT. Max 40 caratteri, niente accenti.
+Il valore SPEED e' una percentuale: valori bassi = molto lento.
 
 SCHERMO
-Stile vettoriale Asteroids: la wavetable e' una polilinea, i grani sono asteroidi che ruotano, la navicella
-sta sulla position e spara ai colpi del ritmo, i dischi volanti sono le formanti della voce, le corsie ritmo
-sono navicelle, 6 piste per la batteria. Footer: AUD US (tempo di un blocco audio, limite ~2900) e LATE.
-LATE compare solo se negli ultimi ~2 secondi e' stata mancata una scadenza audio.
-Se LATE compare spesso con tutto acceso (delay + batteria + molte voci) usa la versione lite.
+Stile vettoriale Asteroids a colori: wavetable, grani come asteroidi, navicella sulla position, onde d'urto sui colpi della
+batteria, icona START (triangolo verde) / STOP (quadrato rosso). Footer: AUD US (tempo di un blocco audio, limite ~2900) e LATE.
 
-LIMITI
-Il carico CPU non e' stato misurato su hardware dall'autore: controlla AUD US e LATE sul tuo FM-1.
+STABILITA'
+Il motore dorme quando non c'e' suono, riduce da solo il carico (meno grani, interpolazione semplice, riverbero spento) se la CPU
+e' al limite, e il display si riavvia da solo dopo un errore SPI. Con carichi molto alti il suono puo' perdere qualita' di proposito.
+Se qualcosa si blocca (o il firmware va in errore) il chip si riavvia da solo entro ~4 s: all'avvio compare "AFTER WATCHDOG RESET" o "AFTER SOFT RESET".
+Il carico CPU non e' stato misurato in modo esaustivo su hardware: controlla AUD US e LATE sul tuo FM-1.
 
 CREDITI E LICENZE
 Codice GRANULAR-1: GPL-3.0 (c) P#.
 Basato su fm1-rust, MIT, (c) 2026 FM-1 Rust Developers: https://github.com/fm1-rust/fm1-rust
+Loader di aggiornamento Firmware Hub: hugelton/felucca-bsp (MPL-2.0). Nessun codice di terzi e' stato copiato dai progetti
+usati come riferimento.

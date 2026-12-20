@@ -4,7 +4,7 @@
 //! Disegno a strisce da 8 righe: nessun framebuffer intero.
 use crate::ui::{kit_mask, DrumView, GenView};
 use granular_core::engine::{p, Dot, NP};
-use granular_core::fixed::sin_q15;
+use granular_core::fixed::{isqrt, sin_q15};
 use granular_core::fx::pf;
 use granular_core::speech::SpeechView;
 use granular_core::SourceKind;
@@ -21,6 +21,7 @@ const LANE_B: i32 = 74;
 const DRUM_Y: i32 = 83;
 const VU_Y: i32 = 95;
 const BULLETS: usize = 6;
+const RINGS: usize = 4;
 
 const fn rgb(r: u32, g: u32, b: u32) -> u16 {
     (((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3)) as u16
@@ -63,6 +64,41 @@ fn maxp(buf: &mut [u8], y0: i32, x: i32, y: i32, c: u16) {
     let n = ((r.max(cr) as u16) << 11) | ((g.max(cg) as u16) << 5) | (b.max(cb) as u16);
     buf[i] = (n >> 8) as u8;
     buf[i + 1] = n as u8;
+}
+
+/// Colore arcobaleno: tinta 0..=255 -> RGB565 a piena saturazione.
+fn hue(h: u32) -> u16 {
+    let h = (h & 255) as i32;
+    let seg = h / 43;
+    let f = (h % 43) * 255 / 42;
+    let (r, g, b) = match seg {
+        0 => (255, f, 0),
+        1 => (255 - f, 255, 0),
+        2 => (0, 255, f),
+        3 => (0, 255 - f, 255),
+        4 => (f, 0, 255),
+        _ => (255, 0, 255 - f),
+    };
+    rgb(r as u32, g as u32, b as u32)
+}
+
+/// Anello che si espande: raggio r, spessore ~2 px, centro (cx, cy).
+fn ring(buf: &mut [u8], y0: i32, cx: i32, cy: i32, r: i32, c: u16) {
+    let r2 = r * r;
+    let ri = (r - 2).max(0);
+    let ri2 = ri * ri;
+    for y in y0..y0 + STRIP as i32 {
+        let dy = y - cy;
+        if dy.abs() > r {
+            continue;
+        }
+        let o = isqrt((r2 - dy * dy) as u64) as i32;
+        let i = if dy.abs() >= ri { 0 } else { isqrt((ri2 - dy * dy) as u64) as i32 };
+        for x in i..=o {
+            put(buf, y0, cx + x, y, c);
+            put(buf, y0, cx - x, y, c);
+        }
+    }
 }
 
 fn dim(c: u16, k: i32) -> u16 {
@@ -176,6 +212,7 @@ pub(super) struct View<'a> {
     pub speech: SpeechView,
     pub drum: DrumView,
     pub voices: u8,
+    pub running: bool,
 }
 
 pub(super) struct Scope {
@@ -185,6 +222,11 @@ pub(super) struct Scope {
     bx: [i16; BULLETS],
     by: [i16; BULLETS],
     last_fire: bool,
+    bcol: [u16; BULLETS],
+    ring_r: [u8; RINGS],
+    ring_x: [i16; RINGS],
+    ring_c: [u16; RINGS],
+    last_hit: u8,
 }
 
 fn ship_x(eff: &[u16; NP]) -> i32 {
@@ -193,7 +235,7 @@ fn ship_x(eff: &[u16; NP]) -> i32 {
 
 impl Scope {
     pub const fn new() -> Self {
-        Scope { kind: None, hold: 0, hold_age: 0, bx: [0; BULLETS], by: [-100; BULLETS], last_fire: false }
+        Scope { kind: None, hold: 0, hold_age: 0, bx: [0; BULLETS], by: [-100; BULLETS], last_fire: false, bcol: [WHITE; BULLETS], ring_r: [255; RINGS], ring_x: [0; RINGS], ring_c: [0; RINGS], last_hit: 0 }
     }
 
     pub fn set_source(&mut self, kind: SourceKind) {
@@ -224,9 +266,33 @@ impl Scope {
             if let Some(i) = (0..BULLETS).find(|i| self.by[*i] <= -50) {
                 self.bx[i] = ship_x(v.eff) as i16;
                 self.by[i] = (SHIP_Y - 8) as i16;
+                self.bcol[i] = if v.drum.hit & 1 != 0 {
+                    AMBER
+                } else if v.drum.hit & 2 != 0 {
+                    PINK
+                } else {
+                    CYAN
+                };
             }
         }
         self.last_fire = fire;
+        // onde d'urto: ogni colpo di batteria lancia un anello colorato dalla navicella
+        for i in 0..RINGS {
+            if self.ring_r[i] < 200 {
+                self.ring_r[i] = self.ring_r[i].saturating_add(5);
+            }
+        }
+        let new = v.drum.hit & !self.last_hit;
+        for vi in 0..6usize {
+            if new & (1 << vi) != 0 {
+                if let Some(i) = (0..RINGS).find(|i| self.ring_r[*i] >= 100).or(Some(0)) {
+                    self.ring_r[i] = 2;
+                    self.ring_x[i] = ship_x(v.eff) as i16;
+                    self.ring_c[i] = VOICE_COLS[vi];
+                }
+            }
+        }
+        self.last_hit = v.drum.hit;
     }
 
     /// Disegna la striscia `row` (0..H/STRIP) in `buf` (RGB565 big endian, W*STRIP*2 byte).
@@ -238,13 +304,37 @@ impl Scope {
         let frame = u32::from(v.frame);
         let blink = v.frame & 4 != 0;
 
-        // polvere stellare (fissa, con scintillio)
-        for k in 0..22u32 {
+        // campo di stelle colorate con parallasse: scorre verso il basso, piu' veloce con piu' grani
+        let drift = 1 + v.dots.len() as u32 / 6;
+        for k in 0..34u32 {
             let h = hash(k, 77);
             let x = (h % W as u32) as i32;
-            let y = ((h >> 9) % FIELD_H as u32) as i32;
-            if (frame / 6 + k) % 5 != 0 {
-                put(buf, y0, x, y, FAINT);
+            let layer = 1 + (k % 3);
+            let y = (((h >> 9) % FIELD_H as u32) + frame * layer * drift / 6) as i32 % FIELD_H;
+            let c = match k % 4 {
+                0 => dim(CYAN, 7),
+                1 => dim(PINK, 7),
+                2 => dim(YELLOW, 6),
+                _ => FAINT,
+            };
+            if (frame / 5 + k) % 7 != 0 {
+                put(buf, y0, x, y, c);
+                if layer == 3 {
+                    put(buf, y0, x + 1, y, c);
+                }
+            }
+        }
+        // onde d'urto delle percussioni
+        for i in 0..RINGS {
+            let r = i32::from(self.ring_r[i]);
+            if r < 120 {
+                ring(buf, y0, i32::from(self.ring_x[i]), SHIP_Y, r, dim(self.ring_c[i], (15 - r / 8).clamp(2, 15)));
+            }
+        }
+        // nastro arcobaleno animato in cima
+        if y0 == 0 {
+            for x in 0..W as i32 {
+                put(buf, y0, x, 0, dim(hue((x as u32) + frame * 3), if v.running { 12 } else { 5 }));
             }
         }
 
@@ -258,7 +348,7 @@ impl Scope {
             while x < W as i32 {
                 let s = tab[base + ((x as usize * 100) / W) % 100];
                 let yy = (i32::from(s) * 20) >> 15;
-                line(buf, y0, x - 2, MID + prev.0, x, MID + yy, WAVE, false);
+                line(buf, y0, x - 2, MID + prev.0, x, MID + yy, if v.running { hue(x as u32 * 2 + frame * 4) } else { WAVE }, false);
                 prev = (yy, x);
                 x += 2;
             }
@@ -282,7 +372,7 @@ impl Scope {
             let cx = 6 + i32::from(d.x) * 228 / 239;
             let cy = 8 + i32::from(d.y) * (FIELD_H - 26) / 255;
             let rot = frame.wrapping_mul(180).wrapping_add(i as u32 * 7_001) + u32::from(d.x) * 90;
-            let col = if w > 150 { WHITE } else { WAVE };
+            let col = if w > 150 { WHITE } else { hue(u32::from(d.x) + frame) };
             rock(buf, y0, cx, cy, r, hash(i as u32, u32::from(d.x >> 3)), rot, col);
         }
 
@@ -302,10 +392,11 @@ impl Scope {
         for i in 0..BULLETS {
             if self.by[i] > -50 {
                 let (bx, by) = (i32::from(self.bx[i]), i32::from(self.by[i]));
-                put(buf, y0, bx, by, WHITE);
-                put(buf, y0, bx + 1, by, WHITE);
-                put(buf, y0, bx, by + 1, WHITE);
-                put(buf, y0, bx + 1, by + 1, WHITE);
+                let bc = self.bcol[i];
+                for dy in 0..4 {
+                    put(buf, y0, bx, by + dy, if dy == 0 { WHITE } else { dim(bc, 15 - dy * 3) });
+                    put(buf, y0, bx + 1, by + dy, if dy == 0 { WHITE } else { dim(bc, 15 - dy * 3) });
+                }
             }
         }
         let thrust = if v.voices > 0 { 3 + ((frame >> 1) & 3) as i32 } else { 0 };
@@ -385,12 +476,30 @@ impl Scope {
             }
         }
 
+        // START/STOP: triangolo verde che pulsa a tempo, quadrato rosso da fermo
+        {
+            let (ix, iy) = (10, 10);
+            if v.running {
+                let pulse = if v.drum.on && v.drum.step % 4 == 0 { 8 } else { 6 };
+                line(buf, y0, ix - pulse / 2, iy - pulse, ix - pulse / 2, iy + pulse, GREEN, true);
+                line(buf, y0, ix - pulse / 2, iy - pulse, ix + pulse, iy, GREEN, false);
+                line(buf, y0, ix - pulse / 2, iy + pulse, ix + pulse, iy, GREEN, false);
+            } else {
+                let c = if blink { PINK } else { dim(PINK, 9) };
+                line(buf, y0, ix - 5, iy - 5, ix + 5, iy - 5, c, false);
+                line(buf, y0, ix + 5, iy - 5, ix + 5, iy + 5, c, false);
+                line(buf, y0, ix + 5, iy + 5, ix - 5, iy + 5, c, false);
+                line(buf, y0, ix - 5, iy + 5, ix - 5, iy - 5, c, false);
+            }
+        }
+
         // livello: linea tratteggiata come i punti di Asteroids
         let len = (v.peak.clamp(0, 32_767) * 232) / 32_767;
         let mut x = 4;
         while x < 4 + len {
-            put(buf, y0, x, VU_Y, if x > 190 { PINK } else { GREEN });
-            put(buf, y0, x + 1, VU_Y, if x > 190 { PINK } else { GREEN });
+            let vc = hue(90 + (x as u32 * 170 / 232));
+            put(buf, y0, x, VU_Y, vc);
+            put(buf, y0, x + 1, VU_Y, vc);
             x += 4;
         }
         let hx = 4 + (self.hold.clamp(0, 32_767) * 232) / 32_767;
@@ -415,6 +524,7 @@ mod tests {
             speech: SpeechView { on: true, f: [700, 1800, 2600], amp: 200, pos: 0 },
             drum: DrumView { on: true, step: 4, kit: 1, hit: 0b000_101, perf: pf::STUT16 },
             voices: 2,
+            running: true,
         }
     }
 
@@ -438,7 +548,9 @@ mod tests {
         eff[p::CLOUD] = 6_000;
         let dots = [Dot { x: 60, y: 128, age: 10 }, Dot { x: 200, y: 20, age: 200 }, Dot { x: 120, y: 200, age: 128 }];
         let view = sample_view(&eff, &dots);
-        sc.tick(&view);
+        for _ in 0..9 {
+            sc.tick(&view);
+        }
         let img = render(&view, &sc);
         let lit = img.chunks_exact(2).filter(|p| p[0] != 0 || p[1] != 0).count();
         assert!(lit > 900, "disegno troppo vuoto: {lit}");

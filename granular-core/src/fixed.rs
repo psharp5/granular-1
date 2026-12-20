@@ -148,6 +148,8 @@ pub fn clip16(x: i32) -> i32 {
 
 /// Moltiplicazione Q15 x Q15 senza overflow per |a| <= 65535, |b| <= 32767.
 #[inline]
+#[track_caller]
 pub fn q15(a: i32, b: i32) -> i32 {
+    debug_assert!(a.abs() <= 65_535 * 2 && b.abs() <= 65_535, "q15 fuori contratto: {a} {b}");
     (a * b) >> 15
 }

@@ -6,9 +6,9 @@ use crate::fixed::*;
 pub const FILTER_TYPES: u8 = 5; // MULTI, LP, HP, BP, COMB
 pub const SAT_TYPES: u8 = 5; // DIST, SRR, CRUSH, CHORUS, FLANGER
 pub const REV_TYPES: u8 = 3; // PLATE S, PLATE L, ROOM
-pub const FILTER_NAMES: [&str; 5] = ["MULTI", "LOWPASS", "HIPASS", "BANDPASS", "COMB"];
+pub const FILTER_NAMES: [&str; 6] = ["MULTI", "LOWPASS", "HIPASS", "BANDPASS", "COMB", "OFF"];
 pub const SAT_NAMES: [&str; 5] = ["DIST", "SRR", "CRUSH", "CHORUS", "FLANGER"];
-pub const REV_NAMES: [&str; 3] = ["PLATE S", "PLATE L", "ROOM"];
+pub const REV_NAMES: [&str; 6] = ["PLATE", "HALL", "ROOM", "ARENA", "TUNNEL", "INFINITE"];
 
 const COMBS: usize = 6;
 const COMB_LEN: [usize; COMBS] = [1116, 1277, 1422, 1557, 1188, 1356];
@@ -436,7 +436,7 @@ impl Fx {
                         let car = sin_q15((self.ring_ph >> 16) as u16);
                         for c in 0..2 {
                             let r = q15(x[c], car);
-                            x[c] = clip16(x[c] + q15(r - x[c], md_mix));
+                            x[c] = clip16(x[c] - q15(x[c], md_mix) + q15(r, md_mix));
                         }
                     }
                     _ => {
@@ -444,8 +444,8 @@ impl Fx {
                         let e = ((16_384 + (lfo >> 1)) * md_depth) >> 15;
                         let k = (map_exp((e + (16_384 - (md_depth >> 1))).clamp(0, 32_767) as u16, 600, 20_000)).min(30_000) as i32;
                         for c in 0..2 {
-                            self.md_lp[c] += ((x[c] - self.md_lp[c]) * k) >> 15;
-                            x[c] = clip16(x[c] + q15(self.md_lp[c] - x[c], md_mix));
+                            self.md_lp[c] += (((x[c] - self.md_lp[c]) >> 1) * k) >> 14;
+                            x[c] = clip16(x[c] - q15(x[c], md_mix) + q15(self.md_lp[c], md_mix));
                         }
                     }
                 }
@@ -573,7 +573,7 @@ impl Fx {
                     }
                     let mut v = clip16(sum);
                     for st in 0..2 {
-                        let len = (AP_LEN[st] * lens[1] / COMB_LEN[1]).max(8);
+                        let len = (AP_LEN[st] * lens[1] / COMB_LEN[1]).clamp(8, AP_BUF - 1);
                         let i = self.ap_pos[c][st];
                         let d = i32::from(self.ap[c][st][i]);
                         let y = clip16(d - (v >> 1));
@@ -623,7 +623,8 @@ fn filter_coeffs(s: &FxSettings) -> (u8, i32, i32, bool) {
         1 => (1, c, c > 32_000),
         2 => (2, c, c < 900),
         3 => (3, c, false),
-        _ => (4, c, false),
+        4 => (4, c, false),
+        _ => (1, c, true),
     };
     let f = (map_exp(cut as u16, 46, 34_693)).min(16_384) as i32;
     (ty, f, q, bypass)
@@ -634,14 +635,28 @@ fn reverb_coeffs(s: &FxSettings) -> ([usize; COMBS], i32, i32) {
     let scale = match s.rev_type {
         0 => 115,
         1 => 256,
-        _ => 180,
+        2 => 180,
+        3 => 300,
+        4 => 340,
+        _ => 256,
     };
     let mut lens = [0usize; COMBS];
     for k in 0..COMBS {
         lens[k] = (COMB_LEN[k] * scale / 256).clamp(8, COMB_BUF - SPREAD - 1);
     }
-    let base_damp = if s.rev_type == 2 { 14_000 } else { 7_000 };
+    let base_damp = match s.rev_type {
+        2 => 14_000,
+        3 => 5_000,
+        4 => 3_500,
+        5 => 9_000,
+        _ => 7_000,
+    };
     let damp = (base_damp - ((i32::from(s.tone) - 16_384) >> 1)).clamp(500, 30_000);
-    let fb = (20_000 + ((i32::from(s.tail) * 11_800) >> 15)).min(31_800);
+    let extra = match s.rev_type {
+        3 => 1_200,
+        4 => 2_000,
+        _ => 0,
+    };
+    let fb = if s.rev_type == 5 { 32_500 } else { (20_000 + extra + ((i32::from(s.tail) * 11_800) >> 15)).min(32_300) };
     (lens, fb, damp)
 }

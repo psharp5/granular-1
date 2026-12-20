@@ -202,6 +202,24 @@ impl InputPin for HeadphoneJack {
     }
 }
 
+/// Reset the chip and boot the installed firmware again (no download mode).
+///
+/// # Panics
+/// On a host this function panics because there is no reset controller.
+#[cfg_attr(
+    not(fm1),
+    allow(clippy::panic, reason = "A host has no FM-1 reset controller.")
+)]
+pub fn reset_now() -> ! {
+    #[cfg(not(fm1))]
+    panic!("reset requires an FM-1");
+    #[cfg(fm1)]
+    {
+        prepare_reset();
+        reset_cores();
+    }
+}
+
 /// Ask m-bootloader to enter USB download mode, then reset the chip.
 ///
 /// # Panics

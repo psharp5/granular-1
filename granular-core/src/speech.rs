@@ -924,8 +924,18 @@ impl Speech {
     fn advance(&mut self) {
         // velocita': da 0.5x (max) a ~10x piu' lenta (min), curva esponenziale
         let inv = (32_767 - i32::from(self.cfg.speed)) as u32;
-        let scale = ((128u64 * u64::from(exp2_q16((inv * 17_612) >> 15))) >> 16) as i32;
+        let scale = ((96u64 * u64::from(exp2_q16((inv * 17_612) >> 15))) >> 16) as i32;
+        // sicurezza: se per piu' di due giri completi non esce nessun segmento (testo fatto solo di pause)
+        // si ferma, invece di girare per sempre dentro l'interrupt audio
+        let mut guard = 3 * (self.len as u32 + 2);
         loop {
+            if guard == 0 {
+                self.active = false;
+                self.vo_tgt = 0;
+                self.no_tgt = 0;
+                return;
+            }
+            guard -= 1;
             if !self.active || self.len == 0 {
                 self.vo_tgt = 0;
                 self.no_tgt = 0;

@@ -1,4 +1,14 @@
-# GRANULAR-1 v1.0 (FM-1_00000005)
+# GRANULAR-1 v1.1 (FM-1_00000005)
+
+- Glitch drum section: GLITCH sound set (clicks, sine pings, noise ticks) and kits CLICK A / CLICK B / PULSE (default).
+- Drums can feed the granulator: TO GRAIN (DIRECT / GRAINS / BOTH) on the RUN page (EDIT layer, knob 4).
+- Simpler voice page (SPEAK, phrase, voice, speed); language follows the phrase.
+- START/STOP with colour LED; LEDs on the other buttons show page / enabled / running state.
+- New presets BASIC (no effects, power-on default) and CLICKS. More granular parameters (timing, jitter, speed, direction,
+  blend, freeze, sample range, glide, voice modes, LFO sync/fade, 19 LFO shapes, 6 reverb types).
+- Stability: hardware watchdog (4 s) and restart on error instead of freezing; engine sleeps when idle, earlier automatic load shedding, display recovers after an SPI error.
+
+# GRANULAR-1 v1.0 (previous) (FM-1_00000005)
 
 Release asset: `GRANULAR-1-FM-1_00000005.fwsc` (full build, 12 grains / 8 voices, with the Firmware Hub update loader).
 

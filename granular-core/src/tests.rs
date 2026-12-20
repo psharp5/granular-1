@@ -802,7 +802,7 @@ mod bench_probe {
         run("8 voci", |e| for n in 40..48 { e.note_on(n, 100) });
         run("8 voci+drum", |e| {
             for n in 40..48 { e.note_on(n, 100) }
-            e.set_drum_cfg(&DrumCfg { level: 24000, tune: 16384, decay: 16384, mix: [30000; 6], drive: 6000, duck: 8000, rev: 8000 });
+            e.set_drum_cfg(&DrumCfg { level: 24000, tune: 16384, decay: 16384, mix: [30000; 6], drive: 6000, duck: 8000, rev: 8000, sound: 0, route: 0 });
             for v in 0..6 { e.drum_trigger(v, 100) }
         });
         run("8 voci+delay", |e| {
@@ -812,5 +812,166 @@ mod bench_probe {
             p.v[crate::engine::p::DLY_FB] = 16000;
             e.set_params(&p);
         });
+    }
+}
+
+#[cfg(test)]
+mod fuzz_probe {
+    use super::*;
+    use crate::drums::DrumCfg;
+    use crate::fx::pf;
+    use crate::speech::SpeechCfg;
+
+    struct R(u32);
+    impl R {
+        fn n(&mut self) -> u32 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 17;
+            self.0 ^= self.0 << 5;
+            self.0
+        }
+        fn r(&mut self, m: u32) -> u32 {
+            self.n() % m
+        }
+        fn extreme(&mut self) -> u16 {
+            match self.r(4) {
+                0 => 0,
+                1 => 32_767,
+                _ => (self.n() & 0x7fff) as u16,
+            }
+        }
+    }
+
+    fn fuzz(seed: u32, iters: usize) {
+        let mut rng = R(seed | 1);
+        let mut e = Box::new(GranularEngine::<12, 8>::new(seed));
+        e.build_source(SourceKind::Morph);
+        let mut buf = [[0i32; 2]; 128];
+        for it in 0..iters {
+            let mut p = Params::default();
+            for v in p.v.iter_mut() {
+                *v = rng.extreme();
+            }
+            p.filter_type = rng.r(7) as u8;
+            p.sat_type = rng.r(5) as u8;
+            p.rev_type = rng.r(6) as u8;
+            p.coherent = rng.r(2) == 1;
+            p.scale = rng.r(4) as u8;
+            p.pitch_range = rng.r(3) as u8;
+            p.grain_mode = rng.r(3) as u8; p.direction = rng.r(17) as u8; p.freeze = rng.r(5) == 0; p.voice_mode = rng.r(3) as u8; p.lfo_sync = rng.r(2) == 1; p.lfo_retrig = rng.r(2) == 1; for s in p.lfo_shape.iter_mut() { *s = rng.r(20) as u8; }
+            p.dly_div = rng.r(8) as u8;
+            p.mod_type = rng.r(6) as u8;
+            e.set_params(&p);
+            e.set_tempo(30 + rng.r(300));
+            e.set_perf(rng.n() & ((1 << pf::COUNT) - 1));
+            e.set_drum_cfg(&DrumCfg { level: rng.extreme(), tune: rng.extreme(), decay: rng.extreme(), mix: [rng.extreme(); 6], drive: rng.extreme(), duck: rng.extreme(), rev: rng.extreme(), sound: rng.r(3) as u8, route: rng.r(3) as u8 });
+            for _ in 0..rng.r(4) {
+                e.drum_trigger(rng.r(6) as usize, 1 + rng.r(127) as u8);
+            }
+            for _ in 0..rng.r(4) {
+                e.note_on(24 + rng.r(72) as u8, 1 + rng.r(127) as u8);
+            }
+            if rng.r(3) == 0 {
+                e.note_off(24 + rng.r(72) as u8);
+            }
+            if rng.r(40) == 0 {
+                let len = 1 + rng.r(40) as usize;
+                let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 -";
+                let text: Vec<u8> = (0..len).map(|_| alphabet[rng.r(alphabet.len() as u32) as usize]).collect();
+                e.set_speech_text(&text);
+            }
+            e.set_speech_cfg(&SpeechCfg { on: rng.r(2) == 1, trig: rng.r(3) as u8, voice: rng.r(8) as u8, level: rng.extreme(), speed: rng.extreme(), pitch: rng.extreme(), formant: rng.extreme(), speech_only: rng.r(4) == 0, lang: rng.r(2) as u8, route: rng.r(3) as u8 });
+            if rng.r(5) == 0 {
+                e.speech_trigger(24 + rng.r(72) as u8);
+            }
+            e.set_pressure(rng.extreme() as i32);
+            for _ in 0..1 + rng.r(3) {
+                buf = [[0; 2]; 128];
+                e.render(&mut buf);
+                for fr in buf.iter() {
+                    assert!(fr[0].abs() <= 20_000_000 && fr[1].abs() <= 20_000_000, "uscita fuori scala iter {it}: {fr:?}");
+                }
+            }
+            if it % 50 == 0 {
+                let _ = e.peak();
+                let mut d = [crate::engine::Dot { x: 0, y: 0, age: 0 }; 16];
+                let _ = e.dots(&mut d);
+            }
+        }
+    }
+
+    #[test]
+    fn random_everything_does_not_panic() {
+        for seed in 1u32..=40 {
+            fuzz(seed.wrapping_mul(2_654_435_761), 1500);
+        }
+    }
+}
+
+#[cfg(test)]
+mod speech_hang_probe {
+    use super::*;
+    use crate::speech::SpeechCfg;
+
+    #[test]
+    fn silent_texts_never_hang_in_loop_mode() {
+        for text in [&b"   "[..], b"-", b" - - ", b"#/", b"1", b"A", b"", b"    X    "] {
+            for lang in 0..2u8 {
+                for trig in 0..3u8 {
+                    let mut e = Box::new(GranularEngine::<12, 8>::new(3));
+                    e.build_source(SourceKind::Morph);
+                    e.set_speech_cfg(&SpeechCfg { on: true, trig, voice: 0, level: 20_000, speed: 28_000, pitch: 16_384, formant: 16_384, speech_only: false, lang, route: 1 });
+                    e.set_speech_text(text);
+                    e.speech_trigger(60);
+                    let mut buf = [[0i32; 2]; 128];
+                    for _ in 0..40 {
+                        e.render(&mut buf);
+                    }
+                }
+            }
+        }
+    }
+}
+
+
+#[cfg(test)]
+mod drum_route_probe {
+    use super::*;
+    use crate::drums::DrumCfg;
+
+    fn run(sound: u8, route: u8) -> (i32, i32) {
+        let mut e = Box::new(GranularEngine::<12, 8>::new(2));
+        e.build_source(SourceKind::Morph);
+        e.set_params(&Params::default());
+        e.set_drum_cfg(&DrumCfg { sound, route, ..DrumCfg::new() });
+        let mut buf = [[0i32; 2]; 128];
+        let (mut direct, mut grains) = (0, 0);
+        for v in 0..6 {
+            e.drum_trigger(v, 110);
+            for _ in 0..30 {
+                e.render(&mut buf);
+                direct = direct.max(buf.iter().map(|f| f[0].abs()).max().unwrap());
+            }
+        }
+        // ora una nota: i grani leggono quello che la batteria ha scritto
+        e.set_drum_cfg(&DrumCfg { sound, route, level: 0, ..DrumCfg::new() });
+        e.note_on(60, 120);
+        for _ in 0..60 {
+            e.render(&mut buf);
+            grains = grains.max(buf.iter().map(|f| f[0].abs()).max().unwrap());
+        }
+        (direct, grains)
+    }
+
+    #[test]
+    fn glitch_sounds_are_audible_and_route_to_grains() {
+        for sound in 0..3 {
+            let (d, _) = run(sound, 0);
+            assert!(d > 1_000, "suono {sound} muto: {d}");
+            let (d1, g1) = run(sound, 1);
+            assert!(d1 < 100_000_000);
+            assert!(g1 > 1_000, "suono {sound}: i grani non sentono la batteria ({g1})");
+            let _ = run(sound, 2);
+        }
     }
 }

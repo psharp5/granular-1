@@ -177,6 +177,38 @@ impl DisplayPort {
 }
 
 impl Display {
+    /// Recover from a failed transfer ([`Error::Timeout`]): abort SPI1, wake the panel again and
+    /// select `clock`. The screen may show a partial frame until the next full redraw.
+    ///
+    /// # Errors
+    /// Returns [`Error::Timeout`] if an initialization command stalls (the driver stays failed).
+    pub fn recover(&mut self, clock: SpiClock) -> Result<(), Error> {
+        let spi = &mut self.spi;
+        clear(spi.port.con_addr(), 1);
+        let Ok(()) = spi.cs.set_high();
+        spi.pending_since = None;
+        write(spi.port.con_addr(), 0x4021);
+        write(spi.port.baud_addr(), SpiClock::Div5 as u32);
+        wait_cycles(5 * 24_000);
+        spi.failed = false;
+        let result = (|| {
+            spi.command(0x01)?;
+            wait_cycles(150 * 24_000);
+            spi.command(0x11)?;
+            wait_cycles(120 * 24_000);
+            spi.command_data(0x3a, &[0x55])?;
+            spi.command_data(0x36, &[0])?;
+            spi.command(0x21)?;
+            spi.command(0x13)?;
+            Ok(())
+        })();
+        if result.is_ok() {
+            write(spi.port.baud_addr(), clock as u32);
+            self.visible = false;
+        }
+        result
+    }
+
     /// Draw a rectangle at (x, y) from exactly width × height × 2 row-major
     /// bytes. Empty in-bounds rectangles are no-ops. On timeout the screen
     /// can contain a partial update; subsequent transfers return `Timeout`.
